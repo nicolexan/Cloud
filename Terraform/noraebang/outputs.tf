@@ -28,3 +28,16 @@ output "test_login_url" {
   description = "Open in a browser to test Google login before the app exists"
   value       = "https://${local.auth_domain}/oauth2/authorize?identity_provider=Google&response_type=code&scope=openid+email+profile&client_id=${aws_cognito_user_pool_client.app.id}&redirect_uri=https://${local.app_domain}/login/callback"
 }
+
+output "library_bucket" {
+  value = aws_s3_bucket.library.bucket
+}
+
+output "dynamodb_table" {
+  value = aws_dynamodb_table.main.name
+}
+
+output "upload_example" {
+  description = "Bulk-upload a folder of MP3s into a listener's library"
+  value       = "aws s3 sync ./my-mp3s s3://${aws_s3_bucket.library.bucket}/users/<slug>/music/ --exclude \"*\" --include \"*.mp3\""
+}

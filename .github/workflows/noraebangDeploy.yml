@@ -36,8 +36,18 @@ jobs:
       with:
         python-version: '3.12'
 
+    - name: Install Lambda Dependencies
+      run: pip install -r lambdas/requirements.txt
+
     - name: Run Lambda Unit Tests
       run: python -m unittest discover -s tests -v
+
+    # Terraform zips build/ingest, so it must exist before plan/apply.
+    - name: Build Lambda Packages
+      run: |
+        rm -rf build/ingest
+        pip install --no-compile --target build/ingest -r lambdas/requirements.txt
+        cp lambdas/ingest.py build/ingest/
 
     - name: Set up Terraform
       uses: hashicorp/setup-terraform@v3
