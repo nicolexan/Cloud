@@ -1,0 +1,10 @@
+# Terraform local state/cache
+**/.terraform/
+*.tfstate
+*.tfstate.*
+
+# Local-only secret values (emails, client secrets)
+*.auto.tfvars
+secrets.tfvars
+
+__pycache__/
