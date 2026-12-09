@@ -39,4 +39,11 @@ resource "aws_apigatewayv2_stage" "default_stage" {
   api_id      = aws_apigatewayv2_api.api.id
   name        = "$default"
   auto_deploy = true
+
+  # Shared (not per-IP) limit across all callers: caps Lambda/DynamoDB/S3 spend if the API is flooded.
+  # Requests above the limit get HTTP 429.
+  default_route_settings {
+    throttling_rate_limit  = var.api_throttle_rate_limit
+    throttling_burst_limit = var.api_throttle_burst_limit
+  }
 }

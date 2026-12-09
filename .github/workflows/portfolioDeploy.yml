@@ -4,12 +4,6 @@ run-name: Deploy infrastructure
 on:
   workflow_dispatch:
     inputs:
-      project:
-        description: 'Which project are we deploying?'
-        required: true
-        type: choice
-        options:
-          - nicolexanportfolio
       dry_run:
         description: 'True for PLAN ONLY'
         required: true
@@ -26,7 +20,7 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: ./Terraform/${{ inputs.project }}
+        working-directory: ./Terraform/nicolexanportfolio
 
     steps:
     - name: Checkout code

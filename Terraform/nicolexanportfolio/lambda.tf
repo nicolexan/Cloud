@@ -29,6 +29,28 @@ resource "aws_iam_role_policy_attachment" "lambda_logs_access" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
+resource "aws_iam_role_policy" "lambda_visitors_access" {
+  name = "visitor-markers-s3"
+  role = aws_iam_role.lambda_exec_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [
+      {
+        Effect   = "Allow",
+        Action   = ["s3:GetObject", "s3:PutObject"],
+        Resource = "${aws_s3_bucket.visitors.arn}/visitors/*"
+      },
+      {
+        # Without ListBucket, HeadObject on a missing key returns 403 instead of 404
+        Effect   = "Allow",
+        Action   = "s3:ListBucket",
+        Resource = aws_s3_bucket.visitors.arn
+      }
+    ]
+  })
+}
+
 resource "aws_lambda_function" "view_counter" {
   function_name = "${var.bucket_name}-view-counter"
   handler       = "view_counter.lambda_handler"
@@ -40,7 +62,10 @@ resource "aws_lambda_function" "view_counter" {
 
   environment {
     variables = {
-      TABLE_NAME = aws_dynamodb_table.db.name
+      TABLE_NAME           = aws_dynamodb_table.db.name
+      VISITOR_BUCKET       = aws_s3_bucket.visitors.bucket
+      VISITOR_WINDOW_HOURS = tostring(var.visitor_window_hours)
+      IP_HASH_SALT         = random_password.ip_hash_salt.result
     }
   }
 }
