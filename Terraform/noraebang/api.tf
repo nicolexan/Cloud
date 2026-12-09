@@ -9,11 +9,12 @@ locals {
     "GET /tracks/{id}/stream",
   ]
   # Browser origins allowed to call the API and fetch library files (also used by library.tf).
+  # API Gateway only accepts http(s) origins, which is fine: the Android app (Capacitor)
+  # serves from https://localhost. (capacitor://localhost would only be needed for iOS.)
   app_origins = [
     "https://${local.app_domain}",
     "http://localhost:5173",
-    "capacitor://localhost",
-    "https://localhost", # Capacitor on Android serves from https://localhost
+    "https://localhost",
   ]
 }
 
