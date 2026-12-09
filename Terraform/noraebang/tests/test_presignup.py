@@ -2,9 +2,10 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lambdas"))
-os.environ["ALLOWED_USERS"] = json.dumps({"Test@Example.com": "test", "other@example.com": "other"})
+ALLOWED = json.dumps({"Test@Example.com": "test", "other@example.com": "other"})
 
 import presignup  # noqa: E402
 
@@ -18,6 +19,11 @@ def event(email, source="PreSignUp_ExternalProvider"):
 
 
 class PreSignUpTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"ALLOWED_USERS": ALLOWED})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_allowlisted_email_is_accepted_case_insensitively(self):
         result = presignup.lambda_handler(event("  TEST@example.COM "), None)
         self.assertTrue(result["response"]["autoConfirmUser"])

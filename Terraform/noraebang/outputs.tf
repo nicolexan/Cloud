@@ -41,3 +41,7 @@ output "upload_example" {
   description = "Bulk-upload a folder of MP3s into a listener's library"
   value       = "aws s3 sync ./my-mp3s s3://${aws_s3_bucket.library.bucket}/users/<slug>/music/ --exclude \"*\" --include \"*.mp3\""
 }
+
+output "api_url" {
+  value = "https://${local.api_domain}"
+}
