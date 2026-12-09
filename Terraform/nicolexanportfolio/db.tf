@@ -7,7 +7,14 @@ resource "aws_dynamodb_table" "db" {
     name = "ID"
     type = "S"
   }
-  
+
+  # Visitor markers (ID = "visitor#<hash>") carry expires_at and are auto-deleted after it passes.
+  # The counter item has no expires_at, so it is never deleted.
+  ttl {
+    attribute_name = "expires_at"
+    enabled        = true
+  }
+
   tags = {
     Project = var.domain_name
   }
