@@ -114,10 +114,13 @@ def read_tags(path, key):
     return meta
 
 
-def art_key(slug, meta):
-    """One cover per album, shared by all its tracks."""
-    album_owner = meta["albumArtist"] or meta["artist"]
-    digest = hashlib.sha1(f"{album_owner}|{meta['album']}".lower().encode("utf-8")).hexdigest()[:16]
+def art_key(slug, key, meta):
+    """One cover per album, shared by all its tracks. Songs without an album tag get their own."""
+    if meta["album"] == UNKNOWN_ALBUM:
+        seed = f"track|{key}"
+    else:
+        seed = f"{meta['albumArtist'] or meta['artist']}|{meta['album']}".lower()
+    digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:16]
     ext = ART_EXT.get(meta["art"][1], "jpg") if meta["art"] else "jpg"
     return f"users/{slug}/art/{digest}.{ext}"
 
@@ -187,7 +190,7 @@ def _upsert(s3, table, bucket, key, slug, size):
 
     art = None
     if meta["art"]:
-        art = art_key(slug, meta)
+        art = art_key(slug, key, meta)
         if not _object_exists(s3, bucket, art):
             data, mime = meta["art"]
             s3.put_object(

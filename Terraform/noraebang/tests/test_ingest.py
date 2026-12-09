@@ -131,10 +131,18 @@ class BuildItemTests(unittest.TestCase):
     def test_art_key_shared_per_album_and_scoped_to_user(self):
         m1 = self.meta(title="A", art=(b"x", "image/jpeg"))
         m2 = self.meta(title="B", art=(b"y", "image/jpeg"))
-        self.assertEqual(ingest.art_key("nicole", m1), ingest.art_key("nicole", m2))
-        self.assertTrue(ingest.art_key("nicole", m1).startswith("users/nicole/art/"))
-        self.assertTrue(ingest.art_key("nicole", m1).endswith(".jpg"))
-        self.assertNotEqual(ingest.art_key("nicole", m1), ingest.art_key("other", m1))
+        k1, k2 = "users/nicole/music/a.mp3", "users/nicole/music/b.mp3"
+        self.assertEqual(ingest.art_key("nicole", k1, m1), ingest.art_key("nicole", k2, m2))
+        self.assertTrue(ingest.art_key("nicole", k1, m1).startswith("users/nicole/art/"))
+        self.assertTrue(ingest.art_key("nicole", k1, m1).endswith(".jpg"))
+        self.assertNotEqual(ingest.art_key("nicole", k1, m1), ingest.art_key("other", k1, m1))
+
+    def test_untagged_album_songs_keep_their_own_cover(self):
+        m = self.meta(album=ingest.UNKNOWN_ALBUM, art=(b"x", "image/jpeg"))
+        self.assertNotEqual(
+            ingest.art_key("nicole", "users/nicole/music/a.mp3", m),
+            ingest.art_key("nicole", "users/nicole/music/b.mp3", m),
+        )
 
 
 if __name__ == "__main__":
