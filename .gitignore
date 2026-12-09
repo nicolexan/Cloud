@@ -8,3 +8,6 @@
 secrets.tfvars
 
 __pycache__/
+
+# Lambda zips built by archive_file
+**/build/

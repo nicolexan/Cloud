@@ -16,3 +16,15 @@ resource "aws_route53_record" "app" {
     evaluate_target_health = false
   }
 }
+
+resource "aws_route53_record" "auth" {
+  zone_id = data.aws_route53_zone.main.zone_id
+  name    = local.auth_domain
+  type    = "A"
+
+  alias {
+    name                   = aws_cognito_user_pool_domain.auth.cloudfront_distribution
+    zone_id                = aws_cognito_user_pool_domain.auth.cloudfront_distribution_zone_id
+    evaluate_target_health = false
+  }
+}
