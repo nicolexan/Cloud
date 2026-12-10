@@ -20,6 +20,7 @@ log = logging.getLogger()
 log.setLevel(logging.INFO)
 
 ID_RE = re.compile(r"^[0-9a-f]{20}$")  # track and playlist IDs
+ALBUM_ID_RE = re.compile(r"^[0-9a-f]{16}$")  # albums are derived from tags; the app hashes artist+album
 STREAM_TTL = 2 * 3600  # presigned audio links
 ART_TTL = 6 * 3600  # presigned cover links (included in list responses)
 UPLOAD_TTL = 10 * 60  # presigned cover-upload links
@@ -322,6 +323,35 @@ class Api:
         )
         return 200, {"uploadUrl": url, "key": key, "headers": {"content-type": content_type}}
 
+    # ---- album pins (albums themselves are derived from track tags in the app)
+    def _album_id(self, path):
+        album_id = path.get("id", "")
+        if not ALBUM_ID_RE.match(album_id):
+            raise NotFound()
+        return album_id
+
+    def list_album_pins(self, slug, claims, path, body):
+        pins = [
+            {"id": item["id"], "pinnedAt": item.get("pinnedAt")}
+            for item in self._query_all(f"USER#{slug}", "ALBUMPIN#")
+        ]
+        return 200, {"albums": pins}
+
+    def pin_album(self, slug, claims, path, body):
+        album_id = self._album_id(path)
+        key = {"PK": f"USER#{slug}", "SK": f"ALBUMPIN#{album_id}"}
+        existing = self.table.get_item(Key=key).get("Item")
+        if existing:  # pinning twice keeps the original position
+            return 200, {"id": album_id, "pinnedAt": existing.get("pinnedAt")}
+        item = {**key, "id": album_id, "pinnedAt": now_iso()}
+        self.table.put_item(Item=item)
+        return 200, {"id": album_id, "pinnedAt": item["pinnedAt"]}
+
+    def unpin_album(self, slug, claims, path, body):
+        album_id = self._album_id(path)
+        self.table.delete_item(Key={"PK": f"USER#{slug}", "SK": f"ALBUMPIN#{album_id}"})
+        return 200, {"ok": True}
+
     # ---- uploads
     def create_uploads(self, slug, claims, path, body):
         """Presigned PUTs straight into the caller's music folder; the ingest Lambda indexes them."""
@@ -366,6 +396,9 @@ ROUTES = {
     "DELETE /playlists/{id}": "delete_playlist",
     "POST /playlists/{id}/cover": "cover_upload",
     "POST /uploads": "create_uploads",
+    "GET /albums/pins": "list_album_pins",
+    "PUT /albums/{id}/pin": "pin_album",
+    "DELETE /albums/{id}/pin": "unpin_album",
 }
 
 

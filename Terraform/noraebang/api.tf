@@ -14,6 +14,9 @@ locals {
     "DELETE /playlists/{id}",
     "POST /playlists/{id}/cover",
     "POST /uploads",
+    "GET /albums/pins",
+    "PUT /albums/{id}/pin",
+    "DELETE /albums/{id}/pin",
   ]
   # Browser origins allowed to call the API and fetch library files (also used by library.tf).
   # API Gateway only accepts http(s) origins, which is fine: the Android app (Capacitor)
@@ -110,7 +113,7 @@ resource "aws_apigatewayv2_api" "api" {
   # API Gateway answers CORS preflight itself (no OPTIONS routes needed).
   cors_configuration {
     allow_origins = local.app_origins
-    allow_methods = ["GET", "POST", "PATCH", "DELETE"]
+    allow_methods = ["GET", "POST", "PUT", "PATCH", "DELETE"]
     allow_headers = ["authorization", "content-type"]
     max_age       = 3600
   }

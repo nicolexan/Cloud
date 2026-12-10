@@ -322,5 +322,44 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(self.s3.ops, [])
 
 
+class AlbumPinTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"ALLOWED_USERS": ALLOWED})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.api = api.Api(FakeTable(page_size=50), FakeS3(), "bucket")
+
+    def call(self, route, path=None, email="me@example.com"):
+        res = api.handle(event(route, email=email, path=path), self.api)
+        return res["statusCode"], json.loads(res["body"])
+
+    def test_pin_list_unpin(self):
+        aid = "0123456789abcdef"
+        status, pin = self.call("PUT /albums/{id}/pin", {"id": aid})
+        self.assertEqual(status, 200)
+        _, listing = self.call("GET /albums/pins")
+        self.assertEqual([p["id"] for p in listing["albums"]], [aid])
+        self.call("DELETE /albums/{id}/pin", {"id": aid})
+        _, listing = self.call("GET /albums/pins")
+        self.assertEqual(listing["albums"], [])
+
+    def test_pinning_twice_keeps_original_time(self):
+        aid = "fedcba9876543210"
+        _, first = self.call("PUT /albums/{id}/pin", {"id": aid})
+        _, second = self.call("PUT /albums/{id}/pin", {"id": aid})
+        self.assertEqual(first["pinnedAt"], second["pinnedAt"])
+
+    def test_pins_are_per_user(self):
+        self.call("PUT /albums/{id}/pin", {"id": "0123456789abcdef"})
+        _, theirs = self.call("GET /albums/pins", email="other@example.com")
+        self.assertEqual(theirs["albums"], [])
+
+    def test_bad_album_ids_are_404(self):
+        for bad in ["", "xyz", "0123456789ABCDEF", "a" * 20, "../../x"]:
+            with self.subTest(bad=bad):
+                status, _ = self.call("PUT /albums/{id}/pin", {"id": bad})
+                self.assertEqual(status, 404)
+
+
 if __name__ == "__main__":
     unittest.main()
