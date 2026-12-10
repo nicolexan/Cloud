@@ -258,5 +258,69 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(status, 404)
 
 
+class UploadTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"ALLOWED_USERS": ALLOWED})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.s3 = FakeS3()
+        self.api = api.Api(FakeTable(), self.s3, "bucket")
+
+    def call(self, body, email="me@example.com"):
+        res = api.handle(event("POST /uploads", email=email, body=body), self.api)
+        return res["statusCode"], json.loads(res["body"])
+
+    def test_presigns_into_callers_music_folder(self):
+        status, body = self.call({"files": [{"name": "01 Misty.mp3", "size": 1000}]})
+        self.assertEqual(status, 200)
+        up = body["uploads"][0]
+        op, params = self.s3.ops[-1]
+        self.assertEqual(op, "put_object")
+        self.assertEqual(params["Key"], "users/me/music/01 Misty.mp3")
+        self.assertEqual(params["ContentType"], "audio/mpeg")
+        self.assertEqual(up["headers"], {"content-type": "audio/mpeg"})
+
+    def test_track_id_matches_ingest_lambda(self):
+        import ingest
+        _, body = self.call({"files": [{"name": "Song.mp3", "size": 1}]})
+        self.assertEqual(body["uploads"][0]["trackId"], ingest.track_id("users/me/music/Song.mp3"))
+
+    def test_other_user_gets_their_own_folder(self):
+        self.call({"files": [{"name": "a.mp3", "size": 1}]}, email="other@example.com")
+        self.assertEqual(self.s3.ops[-1][1]["Key"], "users/other/music/a.mp3")
+
+    def test_file_names_are_sanitized(self):
+        cases = {
+            "../../evil/../x.mp3": "x.mp3",
+            "C:\\Music\\Album\\Track.MP3": "Track.mp3",
+            "bad\x00name\x1f.mp3": "badname.mp3",
+            "노래방 테스트.mp3": "노래방 테스트.mp3",
+            ("x" * 300) + ".mp3": ("x" * 196) + ".mp3",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw[:40]):
+                status, body = self.call({"files": [{"name": raw, "size": 1}]})
+                self.assertEqual(status, 200)
+                self.assertEqual(body["uploads"][0]["filename"], expected)
+
+    def test_rejects_bad_requests(self):
+        bad = [
+            {},
+            {"files": []},
+            {"files": "x"},
+            {"files": [{"name": "song.wav", "size": 1}]},
+            {"files": [{"name": ".mp3", "size": 1}]},
+            {"files": [{"name": "song.mp3", "size": 0}]},
+            {"files": [{"name": "song.mp3", "size": api.MAX_UPLOAD_BYTES + 1}]},
+            {"files": [{"name": "song.mp3"}]},
+            {"files": [{"name": f"{i}.mp3", "size": 1} for i in range(api.MAX_UPLOAD_FILES + 1)]},
+        ]
+        for body in bad:
+            with self.subTest(body=str(body)[:60]):
+                status, _ = self.call(body)
+                self.assertEqual(status, 400)
+        self.assertEqual(self.s3.ops, [])
+
+
 if __name__ == "__main__":
     unittest.main()

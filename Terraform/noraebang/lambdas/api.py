@@ -6,11 +6,13 @@ key and S3 key is built from that slug, never from the request, so a listener ca
 ever see their own library.
 """
 import base64
+import hashlib
 import json
 import logging
 import os
 import re
 import secrets
+import unicodedata
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -26,6 +28,10 @@ MAX_NAME = 100
 MAX_DESCRIPTION = 1000
 MAX_PLAYLIST_TRACKS = 5000
 COVER_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+
+MAX_UPLOAD_FILES = 50  # per request; the app batches larger drops
+MAX_UPLOAD_BYTES = 300 * 1024 * 1024
+MAX_NAME_BYTES = 200
 
 TRACK_FIELDS = (
     "id", "title", "artist", "albumArtist", "album", "genre", "year",
@@ -124,6 +130,27 @@ def clean_playlist_fields(body, creating):
             raise BadRequest("coverKey must be a string or null")
         out["coverKey"] = body["coverKey"]
     return out
+
+
+def track_id(key):
+    """Same ID the ingest Lambda assigns, so the app can tell when an upload is indexed."""
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:20]
+
+
+def safe_music_filename(name):
+    """A safe, flat .mp3 file name from whatever the browser sent (no paths, no control chars)."""
+    if not isinstance(name, str):
+        raise BadRequest("file name is required")
+    name = unicodedata.normalize("NFC", name.replace("\\", "/").split("/")[-1])
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip()
+    if not name.lower().endswith(".mp3") or len(name) <= 4 or name.startswith("."):
+        raise BadRequest(f"only .mp3 files can be uploaded ({name or 'unnamed'})")
+    stem, ext = name[:-4].rstrip(" ."), name[-4:]
+    while len((stem + ext).encode("utf-8")) > MAX_NAME_BYTES:
+        stem = stem[:-1]
+    if not stem:
+        raise BadRequest("file name is too short")
+    return stem + ext.lower()
 
 
 # ---------------------------------------------------------------- routes
@@ -295,6 +322,38 @@ class Api:
         )
         return 200, {"uploadUrl": url, "key": key, "headers": {"content-type": content_type}}
 
+    # ---- uploads
+    def create_uploads(self, slug, claims, path, body):
+        """Presigned PUTs straight into the caller's music folder; the ingest Lambda indexes them."""
+        files = body.get("files")
+        if not isinstance(files, list) or not files:
+            raise BadRequest("files must be a non-empty list")
+        if len(files) > MAX_UPLOAD_FILES:
+            raise BadRequest(f"at most {MAX_UPLOAD_FILES} files per request")
+
+        uploads = []
+        for f in files:
+            if not isinstance(f, dict):
+                raise BadRequest("each file must be an object")
+            size = f.get("size")
+            if not isinstance(size, int) or size <= 0 or size > MAX_UPLOAD_BYTES:
+                raise BadRequest(f"files must be between 1 byte and {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+            filename = safe_music_filename(f.get("name"))
+            key = f"users/{slug}/music/{filename}"
+            url = self.s3.generate_presigned_url(
+                "put_object",
+                Params={"Bucket": self.bucket, "Key": key, "ContentType": "audio/mpeg"},
+                ExpiresIn=UPLOAD_TTL * 6,  # an hour, for slow connections and big batches
+            )
+            uploads.append({
+                "name": f.get("name"),
+                "filename": filename,
+                "trackId": track_id(key),
+                "uploadUrl": url,
+                "headers": {"content-type": "audio/mpeg"},
+            })
+        return 200, {"uploads": uploads}
+
 
 ROUTES = {
     "GET /me": "me",
@@ -306,6 +365,7 @@ ROUTES = {
     "PATCH /playlists/{id}": "update_playlist",
     "DELETE /playlists/{id}": "delete_playlist",
     "POST /playlists/{id}/cover": "cover_upload",
+    "POST /uploads": "create_uploads",
 }
 
 
