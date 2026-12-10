@@ -7,6 +7,12 @@ locals {
     "GET /me",
     "GET /tracks",
     "GET /tracks/{id}/stream",
+    "GET /playlists",
+    "POST /playlists",
+    "GET /playlists/{id}",
+    "PATCH /playlists/{id}",
+    "DELETE /playlists/{id}",
+    "POST /playlists/{id}/cover",
   ]
   # Browser origins allowed to call the API and fetch library files (also used by library.tf).
   # API Gateway only accepts http(s) origins, which is fine: the Android app (Capacitor)
@@ -49,6 +55,12 @@ data "aws_iam_policy_document" "api" {
     sid       = "ReadLibraryFiles"
     actions   = ["s3:GetObject"]
     resources = ["${aws_s3_bucket.library.arn}/users/*"]
+  }
+  statement {
+    # Presigned PUT for playlist covers, and cleanup of replaced/deleted ones.
+    sid       = "ManagePlaylistCovers"
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
+    resources = ["${aws_s3_bucket.library.arn}/users/*/covers/*"]
   }
 }
 

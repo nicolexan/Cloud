@@ -5,23 +5,43 @@ Here we map the token's email to a library slug via ALLOWED_USERS, and every Dyn
 key and S3 key is built from that slug, never from the request, so a listener can only
 ever see their own library.
 """
+import base64
 import json
 import logging
 import os
 import re
+import secrets
+from datetime import datetime, timezone
 from decimal import Decimal
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
 
-TRACK_ID_RE = re.compile(r"^[0-9a-f]{20}$")
+ID_RE = re.compile(r"^[0-9a-f]{20}$")  # track and playlist IDs
 STREAM_TTL = 2 * 3600  # presigned audio links
-ART_TTL = 6 * 3600  # presigned cover links (included in the track list)
+ART_TTL = 6 * 3600  # presigned cover links (included in list responses)
+UPLOAD_TTL = 10 * 60  # presigned cover-upload links
+
+MAX_NAME = 100
+MAX_DESCRIPTION = 1000
+MAX_PLAYLIST_TRACKS = 5000
+COVER_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
 TRACK_FIELDS = (
     "id", "title", "artist", "albumArtist", "album", "genre", "year",
     "trackNo", "discNo", "durationSec", "addedAt",
 )
+PLAYLIST_FIELDS = (
+    "id", "name", "description", "pinned", "pinnedAt", "trackIds", "createdAt", "updatedAt",
+)
+
+
+class BadRequest(Exception):
+    pass
+
+
+class NotFound(Exception):
+    pass
 
 
 # ---------------------------------------------------------------- helpers
@@ -39,6 +59,10 @@ def response(status, body):
     }
 
 
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
 def allowed_users():
     users = json.loads(os.environ.get("ALLOWED_USERS", "{}"))
     return {email.strip().lower(): slug for email, slug in users.items()}
@@ -53,6 +77,55 @@ def caller(event):
     return allowed_users().get(email), claims
 
 
+def parse_body(event):
+    raw = event.get("body")
+    if not raw:
+        return {}
+    if event.get("isBase64Encoded"):
+        raw = base64.b64decode(raw).decode("utf-8")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise BadRequest("body must be JSON")
+    if not isinstance(data, dict):
+        raise BadRequest("body must be a JSON object")
+    return data
+
+
+def clean_playlist_fields(body, creating):
+    """Validate the editable playlist fields present in `body`. Unknown keys are ignored."""
+    out = {}
+    if "name" in body or creating:
+        name = body.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise BadRequest("name is required")
+        if len(name.strip()) > MAX_NAME:
+            raise BadRequest(f"name must be at most {MAX_NAME} characters")
+        out["name"] = name.strip()
+    if "description" in body:
+        desc = body["description"] if body["description"] is not None else ""
+        if not isinstance(desc, str) or len(desc.strip()) > MAX_DESCRIPTION:
+            raise BadRequest(f"description must be text up to {MAX_DESCRIPTION} characters")
+        out["description"] = desc.strip()
+    if "trackIds" in body:
+        ids = body["trackIds"]
+        if not isinstance(ids, list) or not all(isinstance(i, str) and ID_RE.match(i) for i in ids):
+            raise BadRequest("trackIds must be a list of track IDs")
+        ids = list(dict.fromkeys(ids))  # drop duplicates, keep order
+        if len(ids) > MAX_PLAYLIST_TRACKS:
+            raise BadRequest(f"a playlist can hold at most {MAX_PLAYLIST_TRACKS} songs")
+        out["trackIds"] = ids
+    if "pinned" in body:
+        if not isinstance(body["pinned"], bool):
+            raise BadRequest("pinned must be true or false")
+        out["pinned"] = body["pinned"]
+    if "coverKey" in body and not creating:
+        if body["coverKey"] is not None and not isinstance(body["coverKey"], str):
+            raise BadRequest("coverKey must be a string or null")
+        out["coverKey"] = body["coverKey"]
+    return out
+
+
 # ---------------------------------------------------------------- routes
 class Api:
     def __init__(self, table, s3, bucket):
@@ -60,6 +133,7 @@ class Api:
         self.s3 = s3
         self.bucket = bucket
 
+    # ---- shared
     def _presign(self, key, ttl, content_type=None):
         params = {"Bucket": self.bucket, "Key": key}
         if content_type:
@@ -78,8 +152,14 @@ class Api:
                 return
             kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
-    # GET /me
-    def me(self, slug, claims, path):
+    def _delete_file(self, key):
+        try:
+            self.s3.delete_object(Bucket=self.bucket, Key=key)
+        except Exception:  # an orphaned cover is harmless; don't fail the request
+            log.warning("could not delete %s", key, exc_info=True)
+
+    # ---- me / tracks
+    def me(self, slug, claims, path, body):
         return 200, {
             "slug": slug,
             "email": claims.get("email"),
@@ -87,8 +167,7 @@ class Api:
             "picture": claims.get("picture"),
         }
 
-    # GET /tracks
-    def list_tracks(self, slug, claims, path):
+    def list_tracks(self, slug, claims, path, body):
         art_urls = {}  # one presigned URL per cover, shared by an album's tracks
         tracks = []
         for item in self._query_all(f"USER#{slug}", "TRACK#"):
@@ -101,22 +180,132 @@ class Api:
             tracks.append(track)
         return 200, {"tracks": tracks, "artExpiresIn": ART_TTL}
 
-    # GET /tracks/{id}/stream
-    def stream(self, slug, claims, path):
+    def stream(self, slug, claims, path, body):
         track_id = path.get("id", "")
-        if not TRACK_ID_RE.match(track_id):
-            return 404, {"error": "not found"}
+        if not ID_RE.match(track_id):
+            raise NotFound()
         item = self.table.get_item(Key={"PK": f"USER#{slug}", "SK": f"TRACK#{track_id}"}).get("Item")
         if not item:
-            return 404, {"error": "not found"}
+            raise NotFound()
         url = self._presign(item["s3Key"], STREAM_TTL, content_type="audio/mpeg")
         return 200, {"url": url, "expiresIn": STREAM_TTL}
+
+    # ---- playlists
+    def _playlist_key(self, slug, playlist_id):
+        return {"PK": f"USER#{slug}", "SK": f"PLAYLIST#{playlist_id}"}
+
+    def _get_playlist(self, slug, path):
+        playlist_id = path.get("id", "")
+        if not ID_RE.match(playlist_id):
+            raise NotFound()
+        item = self.table.get_item(Key=self._playlist_key(slug, playlist_id)).get("Item")
+        if not item:
+            raise NotFound()
+        return item
+
+    def _playlist_out(self, item):
+        out = {k: item[k] for k in PLAYLIST_FIELDS if k in item}
+        out.setdefault("description", "")
+        out.setdefault("trackIds", [])
+        out["pinned"] = bool(item.get("pinned"))
+        if item.get("coverKey"):
+            out["coverUrl"] = self._presign(item["coverKey"], ART_TTL)
+        return out
+
+    def list_playlists(self, slug, claims, path, body):
+        items = self._query_all(f"USER#{slug}", "PLAYLIST#")
+        return 200, {"playlists": [self._playlist_out(i) for i in items]}
+
+    def create_playlist(self, slug, claims, path, body):
+        fields = clean_playlist_fields(body, creating=True)
+        playlist_id = secrets.token_hex(10)
+        stamp = now_iso()
+        item = {
+            **self._playlist_key(slug, playlist_id),
+            "id": playlist_id,
+            "name": fields["name"],
+            "description": fields.get("description", ""),
+            "trackIds": fields.get("trackIds", []),
+            "pinned": fields.get("pinned", False),
+            "createdAt": stamp,
+            "updatedAt": stamp,
+        }
+        if item["pinned"]:
+            item["pinnedAt"] = stamp
+        self.table.put_item(Item=item)
+        return 201, self._playlist_out(item)
+
+    def get_playlist(self, slug, claims, path, body):
+        return 200, self._playlist_out(self._get_playlist(slug, path))
+
+    def update_playlist(self, slug, claims, path, body):
+        item = self._get_playlist(slug, path)
+        fields = clean_playlist_fields(body, creating=False)
+        stamp = now_iso()
+
+        for key in ("name", "description", "trackIds"):
+            if key in fields:
+                item[key] = fields[key]
+
+        if "pinned" in fields:
+            if fields["pinned"] and not item.get("pinned"):
+                item["pinnedAt"] = stamp
+            elif not fields["pinned"]:
+                item.pop("pinnedAt", None)
+            item["pinned"] = fields["pinned"]
+
+        if "coverKey" in fields:
+            new_key = fields["coverKey"]
+            # Only covers uploaded for *this* playlist (via POST .../cover) are accepted.
+            prefix = f"users/{slug}/covers/{item['id']}-"
+            if new_key is not None and not (
+                new_key.startswith(prefix) and re.fullmatch(r"[0-9a-f]{8}\.(jpg|png|webp)", new_key[len(prefix):])
+            ):
+                raise BadRequest("coverKey must come from the cover upload endpoint")
+            old_key = item.get("coverKey")
+            if new_key:
+                item["coverKey"] = new_key
+            else:
+                item.pop("coverKey", None)
+            if old_key and old_key != new_key:
+                self._delete_file(old_key)
+
+        item["updatedAt"] = stamp
+        self.table.put_item(Item=item)
+        return 200, self._playlist_out(item)
+
+    def delete_playlist(self, slug, claims, path, body):
+        item = self._get_playlist(slug, path)
+        self.table.delete_item(Key=self._playlist_key(slug, item["id"]))
+        if item.get("coverKey"):
+            self._delete_file(item["coverKey"])
+        return 200, {"ok": True}
+
+    def cover_upload(self, slug, claims, path, body):
+        """Presigned PUT for a new cover. The app uploads, then PATCHes coverKey."""
+        item = self._get_playlist(slug, path)
+        content_type = body.get("contentType")
+        if content_type not in COVER_TYPES:
+            raise BadRequest("contentType must be image/jpeg, image/png or image/webp")
+        key = f"users/{slug}/covers/{item['id']}-{secrets.token_hex(4)}.{COVER_TYPES[content_type]}"
+        url = self.s3.generate_presigned_url(
+            "put_object",
+            Params={"Bucket": self.bucket, "Key": key, "ContentType": content_type},
+            ExpiresIn=UPLOAD_TTL,
+        )
+        return 200, {"uploadUrl": url, "key": key, "headers": {"content-type": content_type}}
 
 
 ROUTES = {
     "GET /me": "me",
     "GET /tracks": "list_tracks",
     "GET /tracks/{id}/stream": "stream",
+    "GET /playlists": "list_playlists",
+    "POST /playlists": "create_playlist",
+    "GET /playlists/{id}": "get_playlist",
+    "PATCH /playlists/{id}": "update_playlist",
+    "DELETE /playlists/{id}": "delete_playlist",
+    "POST /playlists/{id}/cover": "cover_upload",
 }
 
 
@@ -128,11 +317,16 @@ def handle(event, api):
     if method is None:
         return response(404, {"error": "not found"})
     try:
-        status, body = getattr(api, method)(slug, claims, event.get("pathParameters") or {})
+        body = parse_body(event)
+        status, payload = getattr(api, method)(slug, claims, event.get("pathParameters") or {}, body)
+    except BadRequest as err:
+        return response(400, {"error": str(err)})
+    except NotFound:
+        return response(404, {"error": "not found"})
     except Exception:
         log.exception("unhandled error on %s", event.get("routeKey"))
         return response(500, {"error": "internal error"})
-    return response(status, body)
+    return response(status, payload)
 
 
 # ---------------------------------------------------------------- AWS wiring

@@ -42,25 +42,41 @@ class FakeTable:
     def get_item(self, Key):
         for i in self.items:
             if i["PK"] == Key["PK"] and i["SK"] == Key["SK"]:
-                return {"Item": i}
+                return {"Item": dict(i)}
         return {}
+
+    def put_item(self, Item):
+        self.delete_item({"PK": Item["PK"], "SK": Item["SK"]})
+        self.items.append(dict(Item))
+
+    def delete_item(self, Key):
+        self.items = [i for i in self.items if (i["PK"], i["SK"]) != (Key["PK"], Key["SK"])]
 
 
 class FakeS3:
     def __init__(self):
         self.calls = []
+        self.deleted = []
+        self.ops = []
 
     def generate_presigned_url(self, op, Params, ExpiresIn):
         self.calls.append(Params["Key"])
+        self.ops.append((op, Params))
         return f"https://signed.example/{Params['Key']}?ttl={ExpiresIn}"
 
+    def delete_object(self, Bucket, Key):
+        self.deleted.append(Key)
 
-def event(route, email="me@example.com", path=None):
-    return {
+
+def event(route, email="me@example.com", path=None, body=None):
+    ev = {
         "routeKey": route,
         "pathParameters": path,
         "requestContext": {"authorizer": {"jwt": {"claims": {"email": email, "name": "Me"}}}},
     }
+    if body is not None:
+        ev["body"] = body if isinstance(body, str) else json.dumps(body)
+    return ev
 
 
 class ApiTests(unittest.TestCase):
@@ -132,6 +148,114 @@ class ApiTests(unittest.TestCase):
         res = api.handle(event("GET /tracks"), api.Api(Boom(), self.s3, "bucket"))
         self.assertEqual(res["statusCode"], 500)
         self.assertNotIn("secret", res["body"])
+
+
+class PlaylistTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"ALLOWED_USERS": ALLOWED})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.s3 = FakeS3()
+        self.table = FakeTable(page_size=50)
+        self.table.items = [i for i in self.table.items if not i["SK"].startswith("PLAYLIST#")]
+        self.api = api.Api(self.table, self.s3, "bucket")
+
+    def call(self, route, body=None, path=None, email="me@example.com"):
+        res = api.handle(event(route, email=email, path=path, body=body), self.api)
+        return res["statusCode"], json.loads(res["body"])
+
+    def create(self, **body):
+        status, playlist = self.call("POST /playlists", {"name": "Road trip", **body})
+        self.assertEqual(status, 201)
+        return playlist
+
+    def test_create_then_list_and_get(self):
+        p = self.create(description=" long drives ", trackIds=[MY_ID, MY_ID, "c" * 20])
+        self.assertRegex(p["id"], r"^[0-9a-f]{20}$")
+        self.assertEqual(p["description"], "long drives")
+        self.assertEqual(p["trackIds"], [MY_ID, "c" * 20])  # duplicates dropped, order kept
+        self.assertFalse(p["pinned"])
+
+        _, listing = self.call("GET /playlists")
+        self.assertEqual([x["id"] for x in listing["playlists"]], [p["id"]])
+        status, got = self.call("GET /playlists/{id}", path={"id": p["id"]})
+        self.assertEqual((status, got["name"]), (200, "Road trip"))
+
+    def test_create_validation(self):
+        for body in [{}, {"name": "   "}, {"name": "x" * 101}, {"name": "ok", "trackIds": ["nope"]},
+                     {"name": "ok", "trackIds": "abc"}, {"name": "ok", "pinned": "yes"}]:
+            with self.subTest(body=body):
+                status, _ = self.call("POST /playlists", body)
+                self.assertEqual(status, 400)
+
+    def test_invalid_json_is_400(self):
+        status, _ = self.call("POST /playlists", "{not json")
+        self.assertEqual(status, 400)
+
+    def test_base64_body_is_accepted(self):
+        import base64
+        ev = event("POST /playlists", body=base64.b64encode(b'{"name": "B64"}').decode())
+        ev["isBase64Encoded"] = True
+        res = api.handle(ev, self.api)
+        self.assertEqual(res["statusCode"], 201)
+
+    def test_patch_fields_and_pinning(self):
+        p = self.create()
+        status, p2 = self.call("PATCH /playlists/{id}", {"name": "Renamed", "pinned": True, "trackIds": [MY_ID]},
+                               path={"id": p["id"]})
+        self.assertEqual(status, 200)
+        self.assertEqual((p2["name"], p2["pinned"], p2["trackIds"]), ("Renamed", True, [MY_ID]))
+        self.assertIn("pinnedAt", p2)
+        _, p3 = self.call("PATCH /playlists/{id}", {"pinned": False}, path={"id": p["id"]})
+        self.assertFalse(p3["pinned"])
+        self.assertNotIn("pinnedAt", p3)
+
+    def test_other_users_cannot_touch_my_playlist(self):
+        p = self.create()
+        for route, body in [("GET /playlists/{id}", None), ("PATCH /playlists/{id}", {"name": "x"}),
+                            ("DELETE /playlists/{id}", None), ("POST /playlists/{id}/cover", {"contentType": "image/jpeg"})]:
+            with self.subTest(route=route):
+                status, _ = self.call(route, body, path={"id": p["id"]}, email="other@example.com")
+                self.assertEqual(status, 404)
+        _, theirs = self.call("GET /playlists", email="other@example.com")
+        self.assertEqual(theirs["playlists"], [])
+
+    def test_cover_upload_flow(self):
+        p = self.create()
+        status, up = self.call("POST /playlists/{id}/cover", {"contentType": "image/jpeg"}, path={"id": p["id"]})
+        self.assertEqual(status, 200)
+        self.assertRegex(up["key"], rf"^users/me/covers/{p['id']}-[0-9a-f]{{8}}\.jpg$")
+        op, params = self.s3.ops[-1]
+        self.assertEqual((op, params["ContentType"]), ("put_object", "image/jpeg"))
+
+        status, p2 = self.call("PATCH /playlists/{id}", {"coverKey": up["key"]}, path={"id": p["id"]})
+        self.assertEqual(status, 200)
+        self.assertIn(up["key"], p2["coverUrl"])
+
+        # Replacing the cover deletes the old file.
+        _, up2 = self.call("POST /playlists/{id}/cover", {"contentType": "image/png"}, path={"id": p["id"]})
+        self.call("PATCH /playlists/{id}", {"coverKey": up2["key"]}, path={"id": p["id"]})
+        self.assertIn(up["key"], self.s3.deleted)
+
+    def test_cover_rejects_bad_types_and_foreign_keys(self):
+        p = self.create()
+        status, _ = self.call("POST /playlists/{id}/cover", {"contentType": "text/html"}, path={"id": p["id"]})
+        self.assertEqual(status, 400)
+        for key in ["users/other/covers/x.jpg", f"users/me/covers/{'f' * 20}-deadbeef.jpg",
+                    f"users/me/music/{p['id']}-deadbeef.jpg", f"users/me/covers/{p['id']}-deadbeef.jpg/../x"]:
+            with self.subTest(key=key):
+                status, _ = self.call("PATCH /playlists/{id}", {"coverKey": key}, path={"id": p["id"]})
+                self.assertEqual(status, 400)
+
+    def test_delete_removes_playlist_and_cover(self):
+        p = self.create()
+        _, up = self.call("POST /playlists/{id}/cover", {"contentType": "image/jpeg"}, path={"id": p["id"]})
+        self.call("PATCH /playlists/{id}", {"coverKey": up["key"]}, path={"id": p["id"]})
+        status, _ = self.call("DELETE /playlists/{id}", path={"id": p["id"]})
+        self.assertEqual(status, 200)
+        self.assertIn(up["key"], self.s3.deleted)
+        status, _ = self.call("GET /playlists/{id}", path={"id": p["id"]})
+        self.assertEqual(status, 404)
 
 
 if __name__ == "__main__":
