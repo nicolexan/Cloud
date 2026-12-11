@@ -21,6 +21,8 @@ log.setLevel(logging.INFO)
 
 ID_RE = re.compile(r"^[0-9a-f]{20}$")  # track and playlist IDs
 ALBUM_ID_RE = re.compile(r"^[0-9a-f]{16}$")  # albums are derived from tags; the app hashes artist+album
+TRACK_ID_RE = re.compile(r"^[0-9a-f]{20}$")  # sha1 of the S3 key, first 20 hex chars
+MAX_RECENT = 50  # "Recently played" history kept per listener
 STREAM_TTL = 2 * 3600  # presigned audio links
 ART_TTL = 6 * 3600  # presigned cover links (included in list responses)
 UPLOAD_TTL = 10 * 60  # presigned cover-upload links
@@ -352,6 +354,25 @@ class Api:
         self.table.delete_item(Key={"PK": f"USER#{slug}", "SK": f"ALBUMPIN#{album_id}"})
         return 200, {"ok": True}
 
+    # ---- recently played (one item per listener: newest first, no repeats, capped)
+    def _recent_key(self, slug):
+        return {"PK": f"USER#{slug}", "SK": "RECENT"}
+
+    def list_recent(self, slug, claims, path, body):
+        item = self.table.get_item(Key=self._recent_key(slug)).get("Item") or {}
+        return 200, {"trackIds": list(item.get("trackIds", []))}
+
+    def add_recent(self, slug, claims, path, body):
+        tid = body.get("trackId")
+        if not isinstance(tid, str) or not TRACK_ID_RE.match(tid):
+            raise BadRequest("trackId must be a track ID")
+        key = self._recent_key(slug)
+        item = self.table.get_item(Key=key).get("Item") or {}
+        ids = [tid] + [t for t in item.get("trackIds", []) if t != tid]
+        ids = ids[:MAX_RECENT]
+        self.table.put_item(Item={**key, "trackIds": ids, "updatedAt": now_iso()})
+        return 200, {"trackIds": ids}
+
     # ---- uploads
     def create_uploads(self, slug, claims, path, body):
         """Presigned PUTs straight into the caller's music folder; the ingest Lambda indexes them."""
@@ -399,6 +420,8 @@ ROUTES = {
     "GET /albums/pins": "list_album_pins",
     "PUT /albums/{id}/pin": "pin_album",
     "DELETE /albums/{id}/pin": "unpin_album",
+    "GET /recent": "list_recent",
+    "POST /recent": "add_recent",
 }
 
 

@@ -361,5 +361,47 @@ class AlbumPinTests(unittest.TestCase):
                 self.assertEqual(status, 404)
 
 
+class RecentTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"ALLOWED_USERS": ALLOWED})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.api = api.Api(FakeTable(page_size=50), FakeS3(), "bucket")
+
+    def call(self, route, body=None, email="me@example.com"):
+        res = api.handle(event(route, email=email, body=body), self.api)
+        return res["statusCode"], json.loads(res["body"])
+
+    def test_empty_then_newest_first_without_repeats(self):
+        _, empty = self.call("GET /recent")
+        self.assertEqual(empty["trackIds"], [])
+        a, b = "a" * 20, "b" * 20
+        self.call("POST /recent", {"trackId": a})
+        self.call("POST /recent", {"trackId": b})
+        status, res = self.call("POST /recent", {"trackId": a})
+        self.assertEqual(status, 200)
+        self.assertEqual(res["trackIds"], [a, b])
+        _, listing = self.call("GET /recent")
+        self.assertEqual(listing["trackIds"], [a, b])
+
+    def test_capped(self):
+        for i in range(api.MAX_RECENT + 5):
+            self.call("POST /recent", {"trackId": f"{i:020x}"})
+        _, listing = self.call("GET /recent")
+        self.assertEqual(len(listing["trackIds"]), api.MAX_RECENT)
+        self.assertEqual(listing["trackIds"][0], f"{api.MAX_RECENT + 4:020x}")
+
+    def test_per_user(self):
+        self.call("POST /recent", {"trackId": "a" * 20})
+        _, theirs = self.call("GET /recent", email="other@example.com")
+        self.assertEqual(theirs["trackIds"], [])
+
+    def test_bad_ids_rejected(self):
+        for bad in [None, "", "xyz", "A" * 20, "a" * 21, 123]:
+            with self.subTest(bad=bad):
+                status, _ = self.call("POST /recent", {"trackId": bad})
+                self.assertEqual(status, 400)
+
+
 if __name__ == "__main__":
     unittest.main()
