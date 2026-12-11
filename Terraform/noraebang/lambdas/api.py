@@ -22,7 +22,7 @@ log.setLevel(logging.INFO)
 ID_RE = re.compile(r"^[0-9a-f]{20}$")  # track and playlist IDs
 ALBUM_ID_RE = re.compile(r"^[0-9a-f]{16}$")  # albums are derived from tags; the app hashes artist+album
 TRACK_ID_RE = re.compile(r"^[0-9a-f]{20}$")  # sha1 of the S3 key, first 20 hex chars
-MAX_RECENT = 50  # "Recently played" history kept per listener
+MAX_RECENT = 30  # "Recently played" history kept per listener
 STREAM_TTL = 2 * 3600  # presigned audio links
 ART_TTL = 6 * 3600  # presigned cover links (included in list responses)
 UPLOAD_TTL = 10 * 60  # presigned cover-upload links
