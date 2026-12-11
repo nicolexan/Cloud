@@ -33,6 +33,7 @@ UPLOAD_TTL = 10 * 60  # presigned cover-upload links
 MAX_NAME = 100
 MAX_DESCRIPTION = 1000
 MAX_PLAYLIST_TRACKS = 5000
+MAX_PLAYLISTS = 1000  # entries in the saved playlist order
 COVER_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 
 MAX_UPLOAD_FILES = 50  # per request; the app batches larger drops
@@ -340,9 +341,28 @@ class Api:
             out["coverUrl"] = self._presign(item["coverKey"], ART_TTL)
         return out
 
+    def _order_key(self, slug):
+        # Not "PLAYLIST#...", so it never shows up among the playlists themselves.
+        return {"PK": f"USER#{slug}", "SK": "PLAYLISTORDER"}
+
     def list_playlists(self, slug, claims, path, body):
         items = self._query_all(f"USER#{slug}", "PLAYLIST#")
-        return 200, {"playlists": [self._playlist_out(i) for i in items]}
+        order = self.table.get_item(Key=self._order_key(slug)).get("Item") or {}
+        return 200, {
+            "playlists": [self._playlist_out(i) for i in items],
+            # The order you dragged them into (IDs; deleted ones are simply skipped by the app).
+            "order": list(order.get("ids", [])),
+        }
+
+    def set_playlist_order(self, slug, claims, path, body):
+        ids = body.get("ids")
+        if not isinstance(ids, list) or not all(isinstance(i, str) and ID_RE.match(i) for i in ids):
+            raise BadRequest("ids must be a list of playlist IDs")
+        ids = list(dict.fromkeys(ids))  # drop duplicates, keep order
+        if len(ids) > MAX_PLAYLISTS:
+            raise BadRequest(f"at most {MAX_PLAYLISTS} playlists can be ordered")
+        self.table.put_item(Item={**self._order_key(slug), "ids": ids, "updatedAt": now_iso()})
+        return 200, {"order": ids}
 
     def create_playlist(self, slug, claims, path, body):
         fields = clean_playlist_fields(body, creating=True)
@@ -511,6 +531,7 @@ ROUTES = {
     "PATCH /tracks/{id}": "update_track",
     "GET /playlists": "list_playlists",
     "POST /playlists": "create_playlist",
+    "PUT /playlists/order": "set_playlist_order",
     "GET /playlists/{id}": "get_playlist",
     "PATCH /playlists/{id}": "update_playlist",
     "DELETE /playlists/{id}": "delete_playlist",

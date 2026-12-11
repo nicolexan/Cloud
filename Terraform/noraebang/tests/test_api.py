@@ -570,3 +570,39 @@ class TrackEditTests(unittest.TestCase):
                 status, _ = self.call(track, {"title": "Mine now"})
                 self.assertEqual(status, 404)
         self.assertEqual(self.file_tags("users/other/music/theirs.mp3")["title"], "Mine")
+
+
+class PlaylistOrderTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"ALLOWED_USERS": ALLOWED})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.table = FakeTable(page_size=50)
+        self.api = api.Api(self.table, FakeS3(), "bucket")
+
+    def call(self, route, body=None, email="me@example.com"):
+        res = api.handle(event(route, email=email, body=body), self.api)
+        return res["statusCode"], json.loads(res["body"])
+
+    def test_order_is_saved_and_returned_with_the_playlists(self):
+        _, before = self.call("GET /playlists")
+        self.assertEqual(before["order"], [])
+        a, b = "a" * 20, "b" * 20
+        status, saved = self.call("PUT /playlists/order", {"ids": [b, a, b]})
+        self.assertEqual((status, saved["order"]), (200, [b, a]))  # duplicates dropped
+        _, after = self.call("GET /playlists")
+        self.assertEqual(after["order"], [b, a])
+        # The order record isn't listed as a playlist.
+        self.assertNotIn("PLAYLISTORDER", [p.get("id") for p in after["playlists"]])
+
+    def test_order_is_per_listener(self):
+        self.call("PUT /playlists/order", {"ids": ["a" * 20]})
+        _, theirs = self.call("GET /playlists", email="other@example.com")
+        self.assertEqual(theirs["order"], [])
+
+    def test_bad_order_is_rejected(self):
+        for body in [{}, {"ids": "nope"}, {"ids": ["short"]}, {"ids": [5]},
+                     {"ids": [f"{i:020x}" for i in range(api.MAX_PLAYLISTS + 1)]}]:
+            with self.subTest(body=str(body)[:40]):
+                status, _ = self.call("PUT /playlists/order", body)
+                self.assertEqual(status, 400)

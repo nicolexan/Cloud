@@ -10,6 +10,7 @@ locals {
     "PATCH /tracks/{id}",
     "GET /playlists",
     "POST /playlists",
+    "PUT /playlists/order",
     "GET /playlists/{id}",
     "PATCH /playlists/{id}",
     "DELETE /playlists/{id}",
