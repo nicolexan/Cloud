@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from urllib.parse import unquote_plus
 
-from mutagen.id3 import ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK, ID3NoHeaderError
+from mutagen.id3 import APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK, ID3NoHeaderError
 from mutagen.mp3 import MP3
 
 log = logging.getLogger()
@@ -132,11 +132,12 @@ def read_tags(path, key):
     return meta
 
 
-def write_tags(path, changes):
+def write_tags(path, changes, picture=None):
     """Write edited fields (see TAG_FRAMES) into the MP3's ID3 tags, in place.
 
-    A value of None (or "") removes that tag. Everything else in the file (other tags,
-    cover art, the audio itself) is left alone, and the file keeps its ID3 version.
+    A value of None (or "") removes that tag. `picture` = (bytes, mime) replaces the cover
+    art. Everything else in the file (other tags, the audio itself) is left alone, and the
+    file keeps its ID3 version.
     """
     try:
         tags = ID3(path)
@@ -155,6 +156,11 @@ def write_tags(path, changes):
         if field in ("trackNo", "discNo") and old and "/" in old:
             text += "/" + old.split("/", 1)[1].strip()  # keep "of 12"
         tags.add(frame(encoding=3, text=[text]))
+
+    if picture is not None:
+        data, mime = picture
+        tags.delall("APIC")
+        tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=data))
 
     version = 4 if tags.version >= (2, 4, 0) else 3
     tags.save(path, v2_version=version)
@@ -251,14 +257,18 @@ def save_item(table, slug, item):
     return result.get("Attributes", item)
 
 
-def index_file(s3, table, bucket, key, slug, size, path):
-    """Index a local copy of the MP3 at `key`: save its cover art and upsert its TRACK item."""
+def index_file(s3, table, bucket, key, slug, size, path, replace_art=False):
+    """Index a local copy of the MP3 at `key`: save its cover art and upsert its TRACK item.
+
+    Covers are shared per album, so an existing one is kept unless `replace_art` (the cover
+    was just changed in the app).
+    """
     meta = read_tags(path, key)
 
     art = None
     if meta["art"]:
         art = art_key(slug, key, meta)
-        if not _object_exists(s3, bucket, art):
+        if replace_art or not _object_exists(s3, bucket, art):
             data, mime = meta["art"]
             s3.put_object(
                 Bucket=bucket, Key=art, Body=data, ContentType=mime,

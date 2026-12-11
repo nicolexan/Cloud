@@ -16,6 +16,7 @@ locals {
     "POST /playlists/{id}/cover",
     "POST /uploads",
     "GET /albums/pins",
+    "POST /albums/art",
     "PUT /albums/{id}/pin",
     "DELETE /albums/{id}/pin",
     "GET /recent",
@@ -70,6 +71,12 @@ data "aws_iam_policy_document" "api" {
     sid       = "ManagePlaylistCovers"
     actions   = ["s3:PutObject", "s3:DeleteObject"]
     resources = ["${aws_s3_bucket.library.arn}/users/*/covers/*"]
+  }
+  statement {
+    # New album covers: presigned PUT into staging/, then read back while rewriting each song.
+    sid       = "StageAlbumArt"
+    actions   = ["s3:PutObject", "s3:GetObject"]
+    resources = ["${aws_s3_bucket.library.arn}/staging/*"]
   }
   statement {
     # Editing a song's details re-indexes it, which saves the cover for a renamed album.

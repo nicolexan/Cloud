@@ -58,6 +58,22 @@ resource "aws_s3_bucket_lifecycle_configuration" "library" {
     }
   }
 
+  # New album covers are staged here only until they're written into the songs.
+  rule {
+    id     = "expire-staging"
+    status = "Enabled"
+    filter {
+      prefix = "staging/"
+    }
+
+    expiration {
+      days = 1
+    }
+    noncurrent_version_expiration {
+      noncurrent_days = 1
+    }
+  }
+
   depends_on = [aws_s3_bucket_versioning.library]
 }
 

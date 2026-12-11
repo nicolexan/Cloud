@@ -1,3 +1,4 @@
+import io
 import json
 import re
 import os
@@ -451,6 +452,10 @@ class EditS3(FakeS3):
         if Key not in self.files:
             raise KeyError(Key)
 
+    def get_object(self, Bucket, Key):
+        data = self.files[Key]  # KeyError ~ NoSuchKey
+        return {"Body": io.BytesIO(data), "ContentLength": len(data)}
+
     def put_object(self, Bucket, Key, Body, **kwargs):
         self.files[Key] = Body
 
@@ -526,6 +531,38 @@ class TrackEditTests(unittest.TestCase):
             with self.subTest(body=bad):
                 status, _ = self.call(self.my_id, bad)
                 self.assertEqual(status, 400)
+
+    def stage(self, data=b"cover-jpeg", slug="me"):
+        key = f"staging/{slug}/{'e' * 32}.jpg"
+        self.s3.files[key] = data
+        return key
+
+    def test_art_upload_gives_a_staging_url(self):
+        res = api.handle(event("POST /albums/art", body={"contentType": "image/jpeg"}), self.api)
+        body = json.loads(res["body"])
+        self.assertEqual(res["statusCode"], 200)
+        self.assertRegex(body["key"], r"^staging/me/[0-9a-f]{32}\.jpg$")
+        bad = api.handle(event("POST /albums/art", body={"contentType": "text/html"}), self.api)
+        self.assertEqual(bad["statusCode"], 400)
+
+    def test_new_cover_is_written_into_the_file_and_replaces_the_album_art(self):
+        status, body = self.call(self.my_id, {"art": self.stage()})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.file_tags()["art"], (b"cover-jpeg", "image/jpeg"))
+        art_key = self.table.get_item({"PK": "USER#me", "SK": f"TRACK#{self.my_id}"})["Item"]["artKey"]
+        self.assertEqual(self.s3.files[art_key], b"cover-jpeg")
+        self.assertIn("artUrl", body["track"])
+        # A second new cover overwrites the album's shared cover file.
+        self.call(self.my_id, {"art": self.stage(b"newer")})
+        self.assertEqual(self.s3.files[art_key], b"newer")
+
+    def test_cover_must_be_the_callers_own_staged_upload(self):
+        for art in [self.stage(slug="other"), "users/me/art/x.jpg", f"staging/me/{'e' * 32}.gif", 5]:
+            with self.subTest(art=art):
+                status, _ = self.call(self.my_id, {"art": art})
+                self.assertEqual(status, 400)
+        status, _ = self.call(self.my_id, {"art": f"staging/me/{'f' * 32}.jpg"})  # never uploaded
+        self.assertEqual(status, 400)
 
     def test_other_listeners_songs_are_not_found(self):
         for track in (self.their_id, "not-an-id", "d" * 20):

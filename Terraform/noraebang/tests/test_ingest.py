@@ -194,6 +194,23 @@ class WriteTagsTests(unittest.TestCase):
         self.assertEqual(ingest.read_tags(self.path, "users/me/music/x.mp3")["year"], 1999)
 
 
+class WritePictureTests(unittest.TestCase):
+    def test_replaces_the_cover(self):
+        path = make_mp3([
+            TIT2(encoding=3, text=["Song"]),
+            APIC(encoding=3, mime="image/png", type=3, desc="", data=PNG_1PX),
+            APIC(encoding=3, mime="image/png", type=4, desc="back", data=PNG_1PX),
+        ])
+        try:
+            ingest.write_tags(path, {}, picture=(b"new-jpeg", "image/jpeg"))
+            meta = ingest.read_tags(path, "users/me/music/x.mp3")
+            self.assertEqual(meta["art"], (b"new-jpeg", "image/jpeg"))
+            self.assertEqual(len(ID3(path).getall("APIC")), 1)
+            self.assertEqual(meta["title"], "Song")
+        finally:
+            os.remove(path)
+
+
 class SaveItemTests(unittest.TestCase):
     def test_removes_optional_fields_the_file_no_longer_has(self):
         table = mock.Mock()

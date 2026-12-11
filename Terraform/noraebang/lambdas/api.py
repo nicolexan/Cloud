@@ -41,6 +41,10 @@ MAX_NAME_BYTES = 200
 MAX_TAG = 200  # characters per text tag (title, artist, album, ...)
 TEXT_TAGS = ("title", "artist", "albumArtist", "album", "genre")
 NUMBER_TAGS = {"year": (1, 9999), "trackNo": (1, 999), "discNo": (1, 99)}
+MAX_ART_BYTES = 5 * 1024 * 1024  # new album covers (the app sends ~100-300 KB JPEGs)
+# New album covers are uploaded here first, then written into each song; S3 expires them.
+STAGING_RE = r"^staging/{slug}/[0-9a-f]{{32}}\.(jpg|png|webp)$"
+ART_MIME = {v: k for k, v in COVER_TYPES.items()}
 
 TRACK_FIELDS = (
     "id", "title", "artist", "albumArtist", "album", "genre", "year",
@@ -167,8 +171,6 @@ def clean_track_fields(body):
             raise BadRequest(f"{field} must be a whole number from {low} to {high}")
         else:
             out[field] = value
-    if not out:
-        raise BadRequest("nothing to change")
     return out
 
 
@@ -256,20 +258,30 @@ class Api:
         fires the ingest trigger, which re-indexes the same values a moment later.
         """
         changes = clean_track_fields(body)
+        art = body.get("art")
+        if art is not None and not (
+            isinstance(art, str) and re.match(STAGING_RE.format(slug=re.escape(slug)), art)
+        ):
+            raise BadRequest("art must be a cover uploaded via POST /albums/art")
+        if not changes and art is None:
+            raise BadRequest("nothing to change")
         tid = path.get("id", "")
         if not ID_RE.match(tid):
             raise NotFound()
         item = self.table.get_item(Key={"PK": f"USER#{slug}", "SK": f"TRACK#{tid}"}).get("Item")
         if not item:
             raise NotFound()
+        picture = self._staged_art(art) if art else None
         key = item["s3Key"]
         with tempfile.TemporaryDirectory() as folder:
             local = os.path.join(folder, "track.mp3")
             self.s3.download_file(self.bucket, key, local)
-            ingest.write_tags(local, changes)
+            ingest.write_tags(local, changes, picture)
             self.s3.upload_file(local, self.bucket, key, ExtraArgs={"ContentType": "audio/mpeg"})
             size = os.path.getsize(local)
-            saved = ingest.index_file(self.s3, self.table, self.bucket, key, slug, size, local)
+            saved = ingest.index_file(
+                self.s3, self.table, self.bucket, key, slug, size, local, replace_art=bool(art)
+            )
         return 200, {"track": self._track_out(saved, {})}
 
     def stream(self, slug, claims, path, body):
@@ -281,6 +293,30 @@ class Api:
             raise NotFound()
         url = self._presign(item["s3Key"], STREAM_TTL, content_type="audio/mpeg")
         return 200, {"url": url, "expiresIn": STREAM_TTL}
+
+    def _staged_art(self, key):
+        """(bytes, mime) of a cover uploaded via POST /albums/art."""
+        try:
+            obj = self.s3.get_object(Bucket=self.bucket, Key=key)
+        except Exception:
+            raise BadRequest("that cover upload has expired; choose the image again")
+        if obj.get("ContentLength", 0) > MAX_ART_BYTES:
+            raise BadRequest("cover images can be at most 5 MB")
+        return obj["Body"].read(), ART_MIME[key.rsplit(".", 1)[1]]
+
+    def art_upload(self, slug, claims, path, body):
+        """Presigned PUT for a new album cover. The app uploads it once, then PATCHes each of
+        the album's songs with {"art": key} to write it into their MP3s."""
+        content_type = body.get("contentType")
+        if content_type not in COVER_TYPES:
+            raise BadRequest("contentType must be image/jpeg, image/png or image/webp")
+        key = f"staging/{slug}/{secrets.token_hex(16)}.{COVER_TYPES[content_type]}"
+        url = self.s3.generate_presigned_url(
+            "put_object",
+            Params={"Bucket": self.bucket, "Key": key, "ContentType": content_type},
+            ExpiresIn=UPLOAD_TTL,
+        )
+        return 200, {"uploadUrl": url, "key": key, "headers": {"content-type": content_type}}
 
     # ---- playlists
     def _playlist_key(self, slug, playlist_id):
@@ -481,6 +517,7 @@ ROUTES = {
     "POST /playlists/{id}/cover": "cover_upload",
     "POST /uploads": "create_uploads",
     "GET /albums/pins": "list_album_pins",
+    "POST /albums/art": "art_upload",
     "PUT /albums/{id}/pin": "pin_album",
     "DELETE /albums/{id}/pin": "unpin_album",
     "GET /recent": "list_recent",
