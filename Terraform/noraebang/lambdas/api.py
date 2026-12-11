@@ -12,9 +12,12 @@ import logging
 import os
 import re
 import secrets
+import tempfile
 import unicodedata
 from datetime import datetime, timezone
 from decimal import Decimal
+
+import ingest  # shared ID3 read/write + indexing (bundled into this Lambda's package)
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
@@ -35,6 +38,9 @@ COVER_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 MAX_UPLOAD_FILES = 50  # per request; the app batches larger drops
 MAX_UPLOAD_BYTES = 300 * 1024 * 1024
 MAX_NAME_BYTES = 200
+MAX_TAG = 200  # characters per text tag (title, artist, album, ...)
+TEXT_TAGS = ("title", "artist", "albumArtist", "album", "genre")
+NUMBER_TAGS = {"year": (1, 9999), "trackNo": (1, 999), "discNo": (1, 99)}
 
 TRACK_FIELDS = (
     "id", "title", "artist", "albumArtist", "album", "genre", "year",
@@ -135,6 +141,37 @@ def clean_playlist_fields(body, creating):
     return out
 
 
+def clean_track_fields(body):
+    """Validate the editable song details present in `body`. None/"" clears a field
+    (the title can't be cleared). Unknown keys are ignored."""
+    out = {}
+    for field in TEXT_TAGS:
+        if field not in body:
+            continue
+        value = body[field] if body[field] is not None else ""
+        if not isinstance(value, str):
+            raise BadRequest(f"{field} must be text")
+        value = re.sub(r"[\x00-\x1f\x7f]", "", value).strip()
+        if len(value) > MAX_TAG:
+            raise BadRequest(f"{field} must be at most {MAX_TAG} characters")
+        if field == "title" and not value:
+            raise BadRequest("title is required")
+        out[field] = value or None
+    for field, (low, high) in NUMBER_TAGS.items():
+        if field not in body:
+            continue
+        value = body[field]
+        if value is None or value == "":
+            out[field] = None
+        elif isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise BadRequest(f"{field} must be a whole number from {low} to {high}")
+        else:
+            out[field] = value
+    if not out:
+        raise BadRequest("nothing to change")
+    return out
+
+
 def track_id(key):
     """Same ID the ingest Lambda assigns, so the app can tell when an upload is indexed."""
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:20]
@@ -197,18 +234,43 @@ class Api:
             "picture": claims.get("picture"),
         }
 
+    def _track_out(self, item, art_urls):
+        track = {k: item[k] for k in TRACK_FIELDS if k in item}
+        art = item.get("artKey")
+        if art:
+            if art not in art_urls:
+                art_urls[art] = self._presign(art, ART_TTL)
+            track["artUrl"] = art_urls[art]
+        return track
+
     def list_tracks(self, slug, claims, path, body):
         art_urls = {}  # one presigned URL per cover, shared by an album's tracks
-        tracks = []
-        for item in self._query_all(f"USER#{slug}", "TRACK#"):
-            track = {k: item[k] for k in TRACK_FIELDS if k in item}
-            art = item.get("artKey")
-            if art:
-                if art not in art_urls:
-                    art_urls[art] = self._presign(art, ART_TTL)
-                track["artUrl"] = art_urls[art]
-            tracks.append(track)
+        tracks = [self._track_out(i, art_urls) for i in self._query_all(f"USER#{slug}", "TRACK#")]
         return 200, {"tracks": tracks, "artExpiresIn": ART_TTL}
+
+    def update_track(self, slug, claims, path, body):
+        """Edit a song's details: rewrite the ID3 tags inside the MP3 in S3, then re-index it.
+
+        The rewrite is a new version of the same key (the bucket keeps old versions for 30
+        days), so the track ID, playlists and history are unaffected. Writing the file also
+        fires the ingest trigger, which re-indexes the same values a moment later.
+        """
+        changes = clean_track_fields(body)
+        tid = path.get("id", "")
+        if not ID_RE.match(tid):
+            raise NotFound()
+        item = self.table.get_item(Key={"PK": f"USER#{slug}", "SK": f"TRACK#{tid}"}).get("Item")
+        if not item:
+            raise NotFound()
+        key = item["s3Key"]
+        with tempfile.TemporaryDirectory() as folder:
+            local = os.path.join(folder, "track.mp3")
+            self.s3.download_file(self.bucket, key, local)
+            ingest.write_tags(local, changes)
+            self.s3.upload_file(local, self.bucket, key, ExtraArgs={"ContentType": "audio/mpeg"})
+            size = os.path.getsize(local)
+            saved = ingest.index_file(self.s3, self.table, self.bucket, key, slug, size, local)
+        return 200, {"track": self._track_out(saved, {})}
 
     def stream(self, slug, claims, path, body):
         track_id = path.get("id", "")
@@ -410,6 +472,7 @@ ROUTES = {
     "GET /me": "me",
     "GET /tracks": "list_tracks",
     "GET /tracks/{id}/stream": "stream",
+    "PATCH /tracks/{id}": "update_track",
     "GET /playlists": "list_playlists",
     "POST /playlists": "create_playlist",
     "GET /playlists/{id}": "get_playlist",

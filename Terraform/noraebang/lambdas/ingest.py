@@ -5,8 +5,12 @@ Triggered by S3 events for keys shaped like  users/<slug>/music/<anything>.mp3
                       upsert the TRACK item under USER#<slug>
   - ObjectRemoved  -> delete the TRACK item
 
-The pure helpers (parse_key, track_id, read_tags, build_item) have no AWS dependencies
-so they can be unit tested locally.
+The API Lambda also uses this module to edit a song's details: write_tags() rewrites the ID3
+tags in the file, and index_file() re-indexes it straight away (so the app gets the result
+without waiting for this trigger, which then re-indexes the same values again).
+
+The pure helpers (parse_key, track_id, read_tags, write_tags, build_item) have no AWS
+dependencies so they can be unit tested locally.
 """
 import hashlib
 import logging
@@ -17,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from urllib.parse import unquote_plus
 
-from mutagen.id3 import ID3NoHeaderError
+from mutagen.id3 import ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK, ID3NoHeaderError
 from mutagen.mp3 import MP3
 
 log = logging.getLogger()
@@ -29,6 +33,20 @@ ART_EXT = {"image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/w
 UNKNOWN_ARTIST = "Unknown Artist"
 UNKNOWN_ALBUM = "Unknown Album"
 UNKNOWN_GENRE = "Unknown"
+
+# Editable fields -> the ID3 frame that stores them.
+TAG_FRAMES = {
+    "title": TIT2,
+    "artist": TPE1,
+    "albumArtist": TPE2,
+    "album": TALB,
+    "genre": TCON,
+    "year": TDRC,
+    "trackNo": TRCK,
+    "discNo": TPOS,
+}
+# Optional item attributes: removed from the TRACK item when the file no longer has them.
+OPTIONAL_ATTRS = ("albumArtist", "year", "trackNo", "discNo", "artKey")
 
 
 # ---------------------------------------------------------------- pure helpers
@@ -114,6 +132,34 @@ def read_tags(path, key):
     return meta
 
 
+def write_tags(path, changes):
+    """Write edited fields (see TAG_FRAMES) into the MP3's ID3 tags, in place.
+
+    A value of None (or "") removes that tag. Everything else in the file (other tags,
+    cover art, the audio itself) is left alone, and the file keeps its ID3 version.
+    """
+    try:
+        tags = ID3(path)
+    except ID3NoHeaderError:
+        tags = ID3()
+
+    for field, value in changes.items():
+        frame = TAG_FRAMES[field]
+        old = _text(tags, frame.__name__)
+        tags.delall(frame.__name__)
+        if field == "year":
+            tags.delall("TYER")  # ID3v2.3 keeps the year here instead
+        if value is None or value == "":
+            continue
+        text = str(value)
+        if field in ("trackNo", "discNo") and old and "/" in old:
+            text += "/" + old.split("/", 1)[1].strip()  # keep "of 12"
+        tags.add(frame(encoding=3, text=[text]))
+
+    version = 4 if tags.version >= (2, 4, 0) else 3
+    tags.save(path, v2_version=version)
+
+
 def art_key(slug, key, meta):
     """One cover per album, shared by all its tracks. Songs without an album tag get their own."""
     if meta["album"] == UNKNOWN_ALBUM:
@@ -173,20 +219,41 @@ def _clients():
 
 
 def _object_exists(s3, bucket, key):
-    from botocore.exceptions import ClientError
-
     try:
         s3.head_object(Bucket=bucket, Key=key)
         return True
-    except ClientError:  # 404, or 403 without ListBucket: either way, (re)write the cover
+    except Exception:  # 404, or 403 without ListBucket: either way, (re)write the cover
         return False
 
 
-def _upsert(s3, table, bucket, key, slug, size):
-    with tempfile.NamedTemporaryFile(suffix=".mp3") as tmp:
-        s3.download_fileobj(bucket, key, tmp)
-        tmp.flush()
-        meta = read_tags(tmp.name, key)
+def save_item(table, slug, item):
+    """Upsert the TRACK item: overwrite every tag field, drop optional ones the file no longer
+    has, and keep the original addedAt. Returns the whole item as stored."""
+    names = {f"#{k}": k for k in item}
+    values = {f":{k}": v for k, v in item.items()}
+    values[":now"] = datetime.now(timezone.utc).isoformat()
+    expression = (
+        "SET "
+        + ", ".join(f"#{k} = :{k}" for k in item)
+        + ", #addedAt = if_not_exists(#addedAt, :now), #updatedAt = :now"
+    )
+    gone = [k for k in OPTIONAL_ATTRS if k not in item]
+    if gone:
+        expression += " REMOVE " + ", ".join(f"#{k}" for k in gone)
+        names.update({f"#{k}": k for k in gone})
+    result = table.update_item(
+        Key={"PK": f"USER#{slug}", "SK": f"TRACK#{item['id']}"},
+        UpdateExpression=expression,
+        ExpressionAttributeNames={**names, "#addedAt": "addedAt", "#updatedAt": "updatedAt"},
+        ExpressionAttributeValues=values,
+        ReturnValues="ALL_NEW",
+    )
+    return result.get("Attributes", item)
+
+
+def index_file(s3, table, bucket, key, slug, size, path):
+    """Index a local copy of the MP3 at `key`: save its cover art and upsert its TRACK item."""
+    meta = read_tags(path, key)
 
     art = None
     if meta["art"]:
@@ -198,20 +265,16 @@ def _upsert(s3, table, bucket, key, slug, size):
                 CacheControl="private,max-age=31536000",
             )
 
-    item = build_item(slug, key, size, meta, art)
-    names = {f"#{k}": k for k in item}
-    values = {f":{k}": v for k, v in item.items()}
-    values[":now"] = datetime.now(timezone.utc).isoformat()
-    table.update_item(
-        Key={"PK": f"USER#{slug}", "SK": f"TRACK#{item['id']}"},
-        # Full overwrite of tag fields; keep the original addedAt on re-upload.
-        UpdateExpression="SET "
-        + ", ".join(f"#{k} = :{k}" for k in item)
-        + ", #addedAt = if_not_exists(#addedAt, :now), #updatedAt = :now",
-        ExpressionAttributeNames={**names, "#addedAt": "addedAt", "#updatedAt": "updatedAt"},
-        ExpressionAttributeValues=values,
-    )
+    item = save_item(table, slug, build_item(slug, key, size, meta, art))
     log.info("indexed %s -> %s (%s / %s)", key, item["id"], item["artist"], item["title"])
+    return item
+
+
+def _upsert(s3, table, bucket, key, slug, size):
+    with tempfile.NamedTemporaryFile(suffix=".mp3") as tmp:
+        s3.download_fileobj(bucket, key, tmp)
+        tmp.flush()
+        index_file(s3, table, bucket, key, slug, size, tmp.name)
 
 
 def lambda_handler(event, context):

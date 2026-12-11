@@ -1,11 +1,14 @@
 import json
+import re
 import os
 import sys
+import tempfile
 import unittest
 from decimal import Decimal
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lambdas"))
+sys.path.insert(0, os.path.dirname(__file__))  # for test_ingest.make_mp3
 ALLOWED = json.dumps({"Me@Example.com": "me", "other@example.com": "other"})
 
 import api  # noqa: E402
@@ -405,3 +408,128 @@ class RecentTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EditTable(FakeTable):
+    """FakeTable plus the update_item shape ingest.save_item uses (SET ... REMOVE ...)."""
+
+    def update_item(self, Key, UpdateExpression, ExpressionAttributeNames,
+                    ExpressionAttributeValues, ReturnValues=None):
+        found = self.get_item(Key).get("Item")
+        item = found or dict(Key)
+        set_part, _, remove_part = UpdateExpression.partition(" REMOVE ")
+        for clause in re.split(r", (?=#)", set_part[len("SET "):]):
+            name, value = clause.split(" = ", 1)
+            attr = ExpressionAttributeNames[name]
+            if value.startswith("if_not_exists"):
+                item.setdefault(attr, ExpressionAttributeValues[":now"])
+            else:
+                item[attr] = ExpressionAttributeValues[value]
+        for name in filter(None, remove_part.split(", ")):
+            item.pop(ExpressionAttributeNames[name], None)
+        self.put_item(item)
+        return {"Attributes": dict(item)}
+
+
+class EditS3(FakeS3):
+    """Holds real MP3 bytes so tags can actually be rewritten."""
+
+    def __init__(self, files):
+        super().__init__()
+        self.files = dict(files)
+
+    def download_file(self, Bucket, Key, Filename):
+        with open(Filename, "wb") as f:
+            f.write(self.files[Key])
+
+    def upload_file(self, Filename, Bucket, Key, ExtraArgs=None):
+        with open(Filename, "rb") as f:
+            self.files[Key] = f.read()
+        self.ops.append(("upload", {"Key": Key, **(ExtraArgs or {})}))
+
+    def head_object(self, Bucket, Key):
+        if Key not in self.files:
+            raise KeyError(Key)
+
+    def put_object(self, Bucket, Key, Body, **kwargs):
+        self.files[Key] = Body
+
+
+class TrackEditTests(unittest.TestCase):
+    def setUp(self):
+        from mutagen.id3 import TALB, TDRC, TIT2, TPE1
+        from test_ingest import make_mp3
+
+        patcher = mock.patch.dict(os.environ, {"ALLOWED_USERS": ALLOWED})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        path = make_mp3([
+            TIT2(encoding=3, text=["Mine"]), TPE1(encoding=3, text=["Artist"]),
+            TALB(encoding=3, text=["Album"]), TDRC(encoding=3, text=["2001"]),
+        ])
+        with open(path, "rb") as f:
+            data = f.read()
+        os.remove(path)
+        # Real IDs: the sha1 of the file's S3 key, as the ingest Lambda assigns them.
+        self.mine, self.theirs = "users/me/music/mine.mp3", "users/other/music/theirs.mp3"
+        self.my_id, self.their_id = api.track_id(self.mine), api.track_id(self.theirs)
+        self.table = EditTable(page_size=50)
+        self.table.items = [
+            {"PK": "USER#me", "SK": f"TRACK#{self.my_id}", "id": self.my_id, "title": "Mine",
+             "s3Key": self.mine, "year": 2001, "addedAt": "2026-01-01T00:00:00+00:00"},
+            {"PK": "USER#other", "SK": f"TRACK#{self.their_id}", "id": self.their_id,
+             "title": "Mine", "s3Key": self.theirs},
+        ]
+        self.s3 = EditS3({self.mine: data, self.theirs: data})
+        self.api = api.Api(self.table, self.s3, "bucket")
+
+    def call(self, track, body, email="me@example.com"):
+        res = api.handle(event("PATCH /tracks/{id}", email=email, path={"id": track}, body=body), self.api)
+        return res["statusCode"], json.loads(res["body"])
+
+    def file_tags(self, key="users/me/music/mine.mp3"):
+        import ingest
+
+        fd, path = tempfile.mkstemp(suffix=".mp3")
+        with os.fdopen(fd, "wb") as f:
+            f.write(self.s3.files[key])
+        try:
+            return ingest.read_tags(path, key)
+        finally:
+            os.remove(path)
+
+    def test_rewrites_the_file_and_returns_the_updated_track(self):
+        status, body = self.call(self.my_id, {"title": "Renamed", "album": "New Album", "trackNo": 4})
+        self.assertEqual(status, 200)
+        track = body["track"]
+        self.assertEqual(track["id"], self.my_id)  # same song, playlists unaffected
+        self.assertEqual(track["addedAt"], "2026-01-01T00:00:00+00:00")  # kept
+        self.assertEqual((track["title"], track["album"], track["trackNo"]), ("Renamed", "New Album", 4))
+        self.assertEqual(track["artist"], "Artist")
+        tags = self.file_tags()
+        self.assertEqual((tags["title"], tags["album"], tags["trackNo"]), ("Renamed", "New Album", 4))
+        self.assertIn(("upload", {"Key": "users/me/music/mine.mp3", "ContentType": "audio/mpeg"}), self.s3.ops)
+        saved = self.table.get_item({"PK": "USER#me", "SK": f"TRACK#{self.my_id}"})["Item"]
+        self.assertEqual(len(self.table.items), 2)  # updated in place, not duplicated
+        self.assertEqual(saved["title"], "Renamed")
+        self.assertTrue(saved["GSI1SK"].startswith("artist#new album#"))
+
+    def test_clearing_a_field_removes_it(self):
+        status, body = self.call(self.my_id, {"year": None})
+        self.assertEqual(status, 200)
+        self.assertNotIn("year", body["track"])
+        self.assertIsNone(self.file_tags()["year"])
+
+    def test_bad_input_is_rejected(self):
+        for bad in [{}, {"title": ""}, {"title": 5}, {"year": "1999"}, {"year": 0},
+                    {"trackNo": True}, {"artist": "x" * 201}]:
+            with self.subTest(body=bad):
+                status, _ = self.call(self.my_id, bad)
+                self.assertEqual(status, 400)
+
+    def test_other_listeners_songs_are_not_found(self):
+        for track in (self.their_id, "not-an-id", "d" * 20):
+            with self.subTest(track=track):
+                status, _ = self.call(track, {"title": "Mine now"})
+                self.assertEqual(status, 404)
+        self.assertEqual(self.file_tags("users/other/music/theirs.mp3")["title"], "Mine")

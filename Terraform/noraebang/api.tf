@@ -7,6 +7,7 @@ locals {
     "GET /me",
     "GET /tracks",
     "GET /tracks/{id}/stream",
+    "PATCH /tracks/{id}",
     "GET /playlists",
     "POST /playlists",
     "GET /playlists/{id}",
@@ -31,9 +32,11 @@ locals {
 }
 
 # ---------- Lambda ----------
+# The package (api.py + ingest.py + mutagen, for editing song details) is assembled into
+# build/api by the deploy workflow before Terraform runs; see "Build Lambda Packages".
 data "archive_file" "api" {
   type        = "zip"
-  source_file = "${path.module}/lambdas/api.py"
+  source_dir  = "${path.module}/build/api"
   output_path = "${path.module}/build/api.zip"
 }
 
@@ -69,7 +72,13 @@ data "aws_iam_policy_document" "api" {
     resources = ["${aws_s3_bucket.library.arn}/users/*/covers/*"]
   }
   statement {
-    # Presigned PUT for MP3 uploads from the web app's Upload page.
+    # Editing a song's details re-indexes it, which saves the cover for a renamed album.
+    sid       = "WriteAlbumArt"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.library.arn}/users/*/art/*"]
+  }
+  statement {
+    # Presigned PUT for MP3 uploads from the Upload page, and rewriting tags when editing.
     sid       = "UploadMusic"
     actions   = ["s3:PutObject"]
     resources = ["${aws_s3_bucket.library.arn}/users/*/music/*"]
@@ -93,8 +102,16 @@ resource "aws_lambda_function" "api" {
   role             = aws_iam_role.api.arn
   filename         = data.archive_file.api.output_path
   source_code_hash = data.archive_file.api.output_base64sha256
-  memory_size      = 256
-  timeout          = 10
+
+  # Editing a song downloads the MP3, rewrites its tags and uploads it again within one
+  # request: more memory also means more network bandwidth, and API Gateway waits up to 30s.
+  memory_size = 1024
+  timeout     = 29
+
+  # Room for the biggest uploads (300 MB) while their tags are rewritten in /tmp.
+  ephemeral_storage {
+    size = 1024
+  }
 
   environment {
     variables = {

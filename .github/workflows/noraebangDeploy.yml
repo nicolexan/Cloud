@@ -42,12 +42,15 @@ jobs:
     - name: Run Lambda Unit Tests
       run: python -m unittest discover -s tests -v
 
-    # Terraform zips build/ingest, so it must exist before plan/apply.
+    # Terraform zips build/ingest and build/api, so they must exist before plan/apply.
+    # The API bundles ingest.py + mutagen too: editing a song rewrites the MP3's tags.
     - name: Build Lambda Packages
       run: |
-        rm -rf build/ingest
+        rm -rf build/ingest build/api
         pip install --no-compile --target build/ingest -r lambdas/requirements.txt
         cp lambdas/ingest.py build/ingest/
+        cp -r build/ingest build/api
+        cp lambdas/api.py build/api/
 
     - name: Set up Terraform
       uses: hashicorp/setup-terraform@v3

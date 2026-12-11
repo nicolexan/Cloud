@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lambdas"))
 
@@ -147,3 +148,64 @@ class BuildItemTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WriteTagsTests(unittest.TestCase):
+    def tearDown(self):
+        os.remove(self.path)
+
+    def test_edits_fields_and_keeps_everything_else(self):
+        self.path = make_mp3([
+            TIT2(encoding=3, text=["Old Title"]),
+            TPE1(encoding=3, text=["Old Artist"]),
+            TPE2(encoding=3, text=["Band"]),
+            TALB(encoding=3, text=["Album"]),
+            TRCK(encoding=3, text=["3/12"]),
+            TDRC(encoding=3, text=["2001"]),
+            APIC(encoding=3, mime="image/png", type=3, desc="", data=PNG_1PX),
+        ])
+        ingest.write_tags(self.path, {
+            "title": "New Title", "trackNo": 5, "year": 2020, "albumArtist": None, "genre": "Jazz",
+        })
+        meta = ingest.read_tags(self.path, "users/me/music/x.mp3")
+        self.assertEqual(meta["title"], "New Title")
+        self.assertEqual(meta["artist"], "Old Artist")  # untouched
+        self.assertIsNone(meta["albumArtist"])  # cleared
+        self.assertEqual(meta["album"], "Album")
+        self.assertEqual((meta["trackNo"], meta["year"], meta["genre"]), (5, 2020, "Jazz"))
+        self.assertEqual(meta["art"], (PNG_1PX, "image/png"))  # cover art kept
+        self.assertEqual(meta["durationSec"], 10)  # audio kept
+        self.assertEqual(str(ID3(self.path)["TRCK"]), "5/12")  # keeps "of 12"
+
+    def test_file_without_tags_gets_them(self):
+        self.path = make_mp3()
+        ingest.write_tags(self.path, {"title": "Named", "album": "Somewhere"})
+        meta = ingest.read_tags(self.path, "users/me/music/x.mp3")
+        self.assertEqual((meta["title"], meta["album"]), ("Named", "Somewhere"))
+
+    def test_keeps_id3v23(self):
+        self.path = make_mp3()
+        id3 = ID3()
+        id3.add(TIT2(encoding=3, text=["Song"]))
+        id3.save(self.path, v2_version=3)
+        ingest.write_tags(self.path, {"year": 1999})
+        tags = ID3(self.path)
+        self.assertEqual(tags.version[:2], (2, 3))
+        self.assertEqual(ingest.read_tags(self.path, "users/me/music/x.mp3")["year"], 1999)
+
+
+class SaveItemTests(unittest.TestCase):
+    def test_removes_optional_fields_the_file_no_longer_has(self):
+        table = mock.Mock()
+        table.update_item.return_value = {"Attributes": {"id": "t", "title": "T"}}
+        item = {"id": "t", "title": "T", "year": 2000}
+        self.assertEqual(ingest.save_item(table, "me", item), {"id": "t", "title": "T"})
+        kwargs = table.update_item.call_args.kwargs
+        expression = kwargs["UpdateExpression"]
+        self.assertIn("#year = :year", expression)
+        self.assertIn("REMOVE", expression)
+        removed = expression.split("REMOVE", 1)[1]
+        for name in ("#albumArtist", "#trackNo", "#discNo", "#artKey"):
+            self.assertIn(name, removed)
+        self.assertNotIn("#year", removed)
+        self.assertEqual(kwargs["Key"], {"PK": "USER#me", "SK": "TRACK#t"})

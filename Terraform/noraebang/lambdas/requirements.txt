@@ -1,2 +1,2 @@
-# Runtime dependencies bundled into the ingest Lambda (also used by the unit tests).
+# Runtime dependencies bundled into the ingest and API Lambdas (also used by the unit tests).
 mutagen==1.48.1
