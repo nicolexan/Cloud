@@ -25,6 +25,7 @@ log.setLevel(logging.INFO)
 ID_RE = re.compile(r"^[0-9a-f]{20}$")  # track and playlist IDs
 ALBUM_ID_RE = re.compile(r"^[0-9a-f]{16}$")  # albums are derived from tags; the app hashes artist+album
 TRACK_ID_RE = re.compile(r"^[0-9a-f]{20}$")  # sha1 of the S3 key, first 20 hex chars
+SHUFFLE_SOURCE_RE = re.compile(r"(album:[0-9a-f]{16}|playlist:[0-9a-f]{20})")
 MAX_RECENT = 30  # "Recently played" history kept per listener
 STREAM_TTL = 2 * 3600  # presigned audio links
 ART_TTL = 6 * 3600  # presigned cover links (included in list responses)
@@ -425,6 +426,7 @@ class Api:
     def delete_playlist(self, slug, claims, path, body):
         item = self._get_playlist(slug, path)
         self.table.delete_item(Key=self._playlist_key(slug, item["id"]))
+        self.table.delete_item(Key={"PK": f"USER#{slug}", "SK": f"SHUFFLE#playlist:{item['id']}"})
         if item.get("coverKey"):
             self._delete_file(item["coverKey"])
         return 200, {"ok": True}
@@ -491,6 +493,24 @@ class Api:
         self.table.put_item(Item={**key, "trackIds": ids, "updatedAt": now_iso()})
         return 200, {"trackIds": ids}
 
+    # ---- shuffle: which albums/playlists play shuffled (one item each, only while it's on)
+    def list_shuffled(self, slug, claims, path, body):
+        items = self._query_all(f"USER#{slug}", "SHUFFLE#")
+        return 200, {"sources": [i["source"] for i in items]}
+
+    def set_shuffled(self, slug, claims, path, body):
+        source, on = body.get("source"), body.get("on")
+        if not isinstance(source, str) or not SHUFFLE_SOURCE_RE.fullmatch(source):
+            raise BadRequest("source must be album:<id> or playlist:<id>")
+        if not isinstance(on, bool):
+            raise BadRequest("on must be true or false")
+        key = {"PK": f"USER#{slug}", "SK": f"SHUFFLE#{source}"}
+        if on:
+            self.table.put_item(Item={**key, "source": source, "updatedAt": now_iso()})
+        else:
+            self.table.delete_item(Key=key)
+        return 200, {"source": source, "on": on}
+
     # ---- uploads
     def create_uploads(self, slug, claims, path, body):
         """Presigned PUTs straight into the caller's music folder; the ingest Lambda indexes them."""
@@ -543,6 +563,8 @@ ROUTES = {
     "DELETE /albums/{id}/pin": "unpin_album",
     "GET /recent": "list_recent",
     "POST /recent": "add_recent",
+    "GET /shuffle": "list_shuffled",
+    "PUT /shuffle": "set_shuffled",
 }
 
 

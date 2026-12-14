@@ -22,6 +22,8 @@ locals {
     "DELETE /albums/{id}/pin",
     "GET /recent",
     "POST /recent",
+    "GET /shuffle",
+    "PUT /shuffle",
   ]
   # Browser origins allowed to call the API and fetch library files (also used by library.tf).
   # API Gateway only accepts http(s) origins, which is fine: the Android app (Capacitor)

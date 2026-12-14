@@ -606,3 +606,44 @@ class PlaylistOrderTests(unittest.TestCase):
             with self.subTest(body=str(body)[:40]):
                 status, _ = self.call("PUT /playlists/order", body)
                 self.assertEqual(status, 400)
+
+
+class ShuffleTests(unittest.TestCase):
+    ALBUM = "album:" + "a" * 16
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"ALLOWED_USERS": ALLOWED})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.api = api.Api(FakeTable(page_size=50), FakeS3(), "bucket")
+
+    def call(self, route, body=None, email="me@example.com", path=None):
+        res = api.handle(event(route, email=email, body=body, path=path), self.api)
+        return res["statusCode"], json.loads(res["body"])
+
+    def sources(self, **kwargs):
+        return self.call("GET /shuffle", **kwargs)[1]["sources"]
+
+    def test_turned_on_and_off_per_listener(self):
+        self.assertEqual(self.sources(), [])
+        for _ in range(2):  # turning it on twice is harmless
+            status, _body = self.call("PUT /shuffle", {"source": self.ALBUM, "on": True})
+            self.assertEqual(status, 200)
+        self.assertEqual(self.sources(), [self.ALBUM])
+        self.assertEqual(self.sources(email="other@example.com"), [])
+        self.call("PUT /shuffle", {"source": self.ALBUM, "on": False})
+        self.assertEqual(self.sources(), [])
+
+    def test_bad_input_is_rejected(self):
+        for body in [{}, {"source": "library", "on": True}, {"source": self.ALBUM},
+                     {"source": self.ALBUM, "on": "yes"}, {"source": self.ALBUM + "\n", "on": True},
+                     {"source": "playlist:" + "a" * 16, "on": True}]:
+            with self.subTest(body=body):
+                self.assertEqual(self.call("PUT /shuffle", body)[0], 400)
+
+    def test_deleting_a_playlist_forgets_its_setting(self):
+        _, playlist = self.call("POST /playlists", {"name": "Mix"})
+        self.call("PUT /shuffle", {"source": f"playlist:{playlist['id']}", "on": True})
+        self.assertEqual(len(self.sources()), 1)
+        self.call("DELETE /playlists/{id}", path={"id": playlist["id"]})
+        self.assertEqual(self.sources(), [])
