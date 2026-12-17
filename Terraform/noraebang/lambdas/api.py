@@ -205,10 +205,13 @@ class Api:
         self.bucket = bucket
 
     # ---- shared
-    def _presign(self, key, ttl, content_type=None):
+    def _presign(self, key, ttl, content_type=None, version=None):
         params = {"Bucket": self.bucket, "Key": key}
         if content_type:
             params["ResponseContentType"] = content_type
+        if version:
+            # Only there to show up in the link: the app keeps covers by path + version.
+            params["ResponseContentDisposition"] = f'inline; filename="{version}"'
         return self.s3.generate_presigned_url("get_object", Params=params, ExpiresIn=ttl)
 
     def _query_all(self, pk, sk_prefix):
@@ -238,18 +241,33 @@ class Api:
             "picture": claims.get("picture"),
         }
 
-    def _track_out(self, item, art_urls):
+    @staticmethod
+    def _art_versions(items):
+        """artKey -> its newest artVer. A cover is one file shared by an album's songs, but only
+        the songs it was changed through carry its version."""
+        newest = {}
+        for item in items:
+            art, version = item.get("artKey"), item.get("artVer")
+            if art and version:
+                newest[art] = max(version, newest.get(art, ""))
+        return newest
+
+    def _track_out(self, item, art_urls, versions):
         track = {k: item[k] for k in TRACK_FIELDS if k in item}
         art = item.get("artKey")
         if art:
             if art not in art_urls:
-                art_urls[art] = self._presign(art, ART_TTL)
+                art_urls[art] = self._presign(
+                    art, ART_TTL, version=versions.get(art, "").rpartition("-")[2]
+                )
             track["artUrl"] = art_urls[art]
         return track
 
     def list_tracks(self, slug, claims, path, body):
         art_urls = {}  # one presigned URL per cover, shared by an album's tracks
-        tracks = [self._track_out(i, art_urls) for i in self._query_all(f"USER#{slug}", "TRACK#")]
+        items = list(self._query_all(f"USER#{slug}", "TRACK#"))
+        versions = self._art_versions(items)
+        tracks = [self._track_out(i, art_urls, versions) for i in items]
         return 200, {"tracks": tracks, "artExpiresIn": ART_TTL}
 
     def update_track(self, slug, claims, path, body):
@@ -284,7 +302,8 @@ class Api:
             saved = ingest.index_file(
                 self.s3, self.table, self.bucket, key, slug, size, local, replace_art=bool(art)
             )
-        return 200, {"track": self._track_out(saved, {})}
+        songs = list(self._query_all(f"USER#{slug}", "TRACK#"))
+        return 200, {"track": self._track_out(saved, {}, self._art_versions([*songs, saved]))}
 
     def stream(self, slug, claims, path, body):
         track_id = path.get("id", "")

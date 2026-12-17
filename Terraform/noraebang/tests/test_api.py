@@ -556,6 +556,36 @@ class TrackEditTests(unittest.TestCase):
         self.call(self.my_id, {"art": self.stage(b"newer")})
         self.assertEqual(self.s3.files[art_key], b"newer")
 
+    def cover_version(self):
+        """The version in the last cover link signed (None if it has none)."""
+        params = [p for op, p in self.s3.ops if op == "get_object" and "/art/" in p["Key"]][-1]
+        return params.get("ResponseContentDisposition")
+
+    def test_replaced_cover_gets_a_new_version_for_every_song_that_shares_it(self):
+        self.call(self.my_id, {"art": self.stage()})
+        first = self.cover_version()
+        self.assertRegex(first, r'^inline; filename="[0-9a-f]{12}"$')
+        self.call(self.my_id, {"art": self.stage(b"newer")})
+        second = self.cover_version()
+        self.assertNotEqual(first, second)
+        # Another song on the album, which never had the cover changed through it.
+        mine = self.table.get_item({"PK": "USER#me", "SK": f"TRACK#{self.my_id}"})["Item"]
+        self.table.items.append({"PK": "USER#me", "SK": "TRACK#sibling", "id": "sibling",
+                                 "title": "Sibling", "artKey": mine["artKey"]})
+        res = api.handle(event("GET /tracks"), self.api)
+        tracks = json.loads(res["body"])["tracks"]
+        self.assertEqual(len({t["artUrl"] for t in tracks if "artUrl" in t}), 1)
+        self.assertEqual(self.cover_version(), second)
+        self.assertNotIn("artVer", tracks[0])
+
+    def test_cover_version_survives_other_edits_and_same_image_keeps_it(self):
+        self.call(self.my_id, {"art": self.stage()})
+        first = self.cover_version()
+        self.call(self.my_id, {"title": "Renamed"})
+        self.assertEqual(self.cover_version(), first)
+        self.call(self.my_id, {"art": self.stage()})  # e.g. the album's next song
+        self.assertEqual(self.cover_version(), first)
+
     def test_cover_must_be_the_callers_own_staged_upload(self):
         for art in [self.stage(slug="other"), "users/me/art/x.jpg", f"staging/me/{'e' * 32}.gif", 5]:
             with self.subTest(art=art):

@@ -257,15 +257,23 @@ def save_item(table, slug, item):
     return result.get("Attributes", item)
 
 
+def art_version(data):
+    """"<when>-<hash of the image>": the time says which is newest, the hash names the image
+    (the same for every song of an album given the same cover)."""
+    now = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+    return f"{now}-{hashlib.sha256(data).hexdigest()[:12]}"
+
+
 def index_file(s3, table, bucket, key, slug, size, path, replace_art=False):
     """Index a local copy of the MP3 at `key`: save its cover art and upsert its TRACK item.
 
     Covers are shared per album, so an existing one is kept unless `replace_art` (the cover
-    was just changed in the app).
+    was just changed in the app). Replacing one also records `artVer` on the song, so apps that
+    keep covers know to fetch it again; ordinary re-indexing leaves `artVer` alone.
     """
     meta = read_tags(path, key)
 
-    art = None
+    art = art_ver = None
     if meta["art"]:
         art = art_key(slug, key, meta)
         if replace_art or not _object_exists(s3, bucket, art):
@@ -274,8 +282,13 @@ def index_file(s3, table, bucket, key, slug, size, path, replace_art=False):
                 Bucket=bucket, Key=art, Body=data, ContentType=mime,
                 CacheControl="private,max-age=31536000",
             )
+        if replace_art:
+            art_ver = art_version(meta["art"][0])
 
-    item = save_item(table, slug, build_item(slug, key, size, meta, art))
+    attrs = build_item(slug, key, size, meta, art)
+    if art_ver:
+        attrs["artVer"] = art_ver
+    item = save_item(table, slug, attrs)
     log.info("indexed %s -> %s (%s / %s)", key, item["id"], item["artist"], item["title"])
     return item
 
