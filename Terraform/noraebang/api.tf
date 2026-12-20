@@ -5,6 +5,7 @@
 locals {
   api_routes = [
     "GET /me",
+    "GET /startup",
     "GET /tracks",
     "GET /tracks/{id}/stream",
     "PATCH /tracks/{id}",

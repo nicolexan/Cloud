@@ -365,6 +365,43 @@ class AlbumPinTests(unittest.TestCase):
                 self.assertEqual(status, 404)
 
 
+class StartupTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"ALLOWED_USERS": ALLOWED})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.api = api.Api(FakeTable(page_size=50), FakeS3(), "bucket")
+
+    def call(self, route, body=None, path=None, email="me@example.com"):
+        res = api.handle(event(route, email=email, body=body, path=path), self.api)
+        return res["statusCode"], json.loads(res["body"])
+
+    def test_returns_each_list_as_its_own_route_does(self):
+        self.call("PUT /albums/{id}/pin", path={"id": "0123456789abcdef"})
+        self.call("POST /recent", {"trackId": MY_ID})
+        self.call("PUT /shuffle", {"source": "album:" + "a" * 16, "on": True})
+        status, body = self.call("GET /startup")
+        self.assertEqual(status, 200)
+        for part, route in [("tracks", "GET /tracks"), ("playlists", "GET /playlists"),
+                            ("albumPins", "GET /albums/pins"), ("recent", "GET /recent"),
+                            ("shuffle", "GET /shuffle")]:
+            with self.subTest(part=part):
+                _, alone = self.call(route)
+                if part == "tracks":  # cover links are signed afresh each time
+                    for t in [*alone["tracks"], *body["tracks"]["tracks"]]:
+                        t.pop("artUrl", None)
+                self.assertEqual(body[part], alone)
+        self.assertEqual(len(body["tracks"]["tracks"]), 2)
+        self.assertEqual(body["recent"]["trackIds"], [MY_ID])
+
+    def test_only_the_callers_own_lists(self):
+        self.call("PUT /albums/{id}/pin", path={"id": "0123456789abcdef"})
+        _, body = self.call("GET /startup", email="other@example.com")
+        self.assertEqual([t["id"] for t in body["tracks"]["tracks"]], [OTHER_ID])
+        self.assertEqual(body["albumPins"]["albums"], [])
+        self.assertEqual(self.call("GET /startup", email="stranger@example.com")[0], 403)
+
+
 class RecentTests(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.dict(os.environ, {"ALLOWED_USERS": ALLOWED})

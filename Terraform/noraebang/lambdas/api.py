@@ -517,6 +517,23 @@ class Api:
         items = self._query_all(f"USER#{slug}", "SHUFFLE#")
         return 200, {"sources": [i["source"] for i in items]}
 
+    # ---- everything the app shows when it opens, in one request
+    STARTUP_PARTS = {
+        "tracks": "list_tracks",
+        "playlists": "list_playlists",
+        "albumPins": "list_album_pins",
+        "recent": "list_recent",
+        "shuffle": "list_shuffled",
+    }
+
+    def startup(self, slug, claims, path, body):
+        """The five lists the app loads on opening, each exactly as its own GET route returns
+        it, so a phone makes one round trip instead of five."""
+        out = {}
+        for part, method in self.STARTUP_PARTS.items():
+            _status, out[part] = getattr(self, method)(slug, claims, path, body)
+        return 200, out
+
     def set_shuffled(self, slug, claims, path, body):
         source, on = body.get("source"), body.get("on")
         if not isinstance(source, str) or not SHUFFLE_SOURCE_RE.fullmatch(source):
@@ -565,6 +582,7 @@ class Api:
 
 ROUTES = {
     "GET /me": "me",
+    "GET /startup": "startup",
     "GET /tracks": "list_tracks",
     "GET /tracks/{id}/stream": "stream",
     "PATCH /tracks/{id}": "update_track",
